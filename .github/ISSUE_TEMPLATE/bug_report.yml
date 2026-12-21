@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a bug or regression in Oktin
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `oktin ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Hardware & environment (`oktin doctor`)
+      description: Paste output of `oktin doctor` (OS, CPU, RAM, GPU, CUDA version).
+    validations:
+      required: false

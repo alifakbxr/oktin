@@ -1,0 +1,8 @@
+[package]
+name = "oktin-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency Unix Domain Socket (0600) and NDJSON v1 protocol for Oktin"
+
+[dependencies]

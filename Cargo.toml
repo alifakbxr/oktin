@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oktin-hw",
+    "crates/oktin-loader",
+    "crates/oktin-ipc",
+    "crates/oktin-kv",
+    "crates/oktin-core",
+    "crates/oktin-ctx",
+    "crates/oktin-tui",
+    "crates/oktin-cuda",
+    "crates/oktin-daemon",
+    "sidecars/oktin-edge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

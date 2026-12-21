@@ -1,0 +1,1048 @@
+use oktin_cuda::{CudaDeviceInfo, DeviceMode, VramBudget};
+use oktin_daemon::{
+    discover_installed_models, load_optional_model_auto, resolve_model_file, serve_server,
+    DaemonState,
+};
+use oktin_hw::HardwareProfile;
+use oktin_ipc::{default_socket_path, extract_json_string, IpcClient, IpcServer, Method, Request};
+use oktin_loader::open_model_auto;
+use oktin_tui::{clean_debug_tags, run_interactive_tui, TuiApp};
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn print_usage() {
+    println!(
+        "Large language model runner — clean-slate, non-GGUF, zero-bloat (Oktin v0.1.0)\n\n\
+         Usage:\n\
+           oktin [command]\n\n\
+         Available Commands:\n\
+           serve | up    Start oktin daemon (CPU, GPU, or Hybrid)\n\
+           run           Run a model (auto-detects best device, defaults to Q4)\n\
+           pull          Pull a SafeTensors model from Hugging Face (single or sharded)\n\
+           list | ls     List models\n\
+           ps            List running models\n\
+           show          Show information for a model\n\
+           stop | unload Stop a running model and release RAM/VRAM\n\
+           rm            Remove a model\n\
+           doctor        Check CPU SIMD, RAM, GPU VRAM, CUDA, and socket health\n\
+           profile       Show hardware profile and memory budgets\n\
+           status        Check daemon ping and loaded models\n\
+           chat          Send a single prompt to the running daemon\n\
+           help          Help about any command\n\n\
+         Flags:\n\
+           -v, --version Show version for oktin"
+    );
+}
+
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn cmd_profile() {
+    let profile = HardwareProfile::detect();
+    println!("{}", profile.format_report());
+}
+
+fn cmd_doctor() {
+    let profile = HardwareProfile::detect();
+    let gpu = CudaDeviceInfo::detect();
+    let vram = VramBudget::from_info(&gpu, 512);
+    let models = discover_installed_models();
+    let sock = default_socket_path();
+    let daemon_online = IpcClient::connect_at(&sock).is_ok();
+    let cuda_compiled = cfg!(feature = "cuda");
+
+    println!("=== Oktin Doctor Diagnostic Report (v0.1.0) ===");
+    println!(
+        "[✓] OS / Arch          : {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!(
+        "[✓] CPU Logical Cores  : {} (thread budget: {})",
+        profile.logical_cores, profile.budget.thread_budget
+    );
+    println!(
+        "[✓] CPU SIMD           : {}",
+        if profile.simd_features.is_empty() {
+            "none".to_string()
+        } else {
+            profile.simd_features.join(", ")
+        }
+    );
+    println!(
+        "[✓] System RAM         : {} MB total, {} MB available (Hot budget: {} MB)",
+        profile.memory.total_mb, profile.memory.available_mb, profile.budget.hot_ram_budget_mb
+    );
+    if gpu.available {
+        println!(
+            "[✓] GPU Detected       : {} ({}, driver {}, {} MB total / {} MB free, usable {} MB)",
+            gpu.name,
+            gpu.compute_cap,
+            gpu.driver_version,
+            gpu.total_vram_mb,
+            gpu.free_vram_mb,
+            vram.usable_vram_mb
+        );
+    } else {
+        println!("[!] GPU Detected       : None (CPU-only mode)");
+    }
+    println!(
+        "[{}] CUDA Backend       : {}",
+        if cuda_compiled { "✓" } else { "i" },
+        if cuda_compiled {
+            "Compiled with --features cuda (sm_86 kernels active)"
+        } else {
+            "CPU build (build with --features cuda to enable GPU kernels)"
+        }
+    );
+    println!(
+        "[✓] Installed Models   : {} non-GGUF model(s) in ~/.local/share/oktin/models/",
+        models.len()
+    );
+    println!(
+        "[{}] Daemon UDS Socket  : {} ({})",
+        if daemon_online { "✓" } else { "i" },
+        sock.display(),
+        if daemon_online {
+            "online"
+        } else {
+            "idle/stopped"
+        }
+    );
+}
+
+fn cmd_up(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let model_path = parse_flag_value(args, "--model").map(PathBuf::from);
+    let device_mode = parse_flag_value(args, "--device")
+        .map(|s| DeviceMode::parse(&s))
+        .unwrap_or(DeviceMode::Cpu);
+    let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
+    let use_q4 = quant_mode.eq_ignore_ascii_case("q4");
+    #[cfg(feature = "cuda")]
+    let gpu_layer_override =
+        parse_flag_value(args, "--gpu-layers").and_then(|s| s.parse::<usize>().ok());
+
+    let profile = HardwareProfile::detect();
+    println!("{}", profile.format_report());
+    if device_mode != DeviceMode::Cpu {
+        let gpu = CudaDeviceInfo::detect();
+        let vram = VramBudget::from_info(&gpu, 512);
+        println!(
+            "Execution Device   : {:?} (GPU: {}, usable VRAM: {} MB)",
+            device_mode, gpu.name, vram.usable_vram_mb
+        );
+    } else {
+        println!("Execution Device   : Cpu");
+    }
+
+    let (model, tokenizer, model_name) = match load_optional_model_auto(model_path.as_deref()) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            process::exit(1);
+        }
+    };
+
+    if let Some(m) = &model {
+        let meta = m.metadata();
+        println!(
+            "Loaded model '{}' (format={:?}, layers={}, hidden={}, tensors={}, tokenizer={})",
+            model_name,
+            meta.format,
+            meta.layer_count,
+            meta.hidden_size,
+            meta.tensor_count,
+            if tokenizer.is_some() {
+                "loaded"
+            } else {
+                "none"
+            }
+        );
+    } else {
+        println!(
+            "No --model specified and no installed models found; pass --model <path> or run 'oktin pull <hf-repo>'."
+        );
+    }
+
+    let state = Arc::new(DaemonState::with_loader(
+        profile, model, tokenizer, model_name,
+    ));
+
+    if device_mode == DeviceMode::Cpu && use_q4 {
+        if let Some(ref loader) = state.model {
+            println!("Quantizing model weights to CPU Q4_G64 (max_seq=2048)...");
+            match oktin_core::CpuResidentEngine::load(loader.as_ref(), 2048, true) {
+                Ok(ce) => {
+                    let mb = ce.memory_bytes() / (1024 * 1024);
+                    println!(
+                        "CPU Q4_G64 engine ready: {mb} MiB RAM ({} threads, {} layers)",
+                        oktin_core::cpu_engine::cpu_threads(),
+                        ce.layers.len()
+                    );
+                    state.set_cpu_q4_engine(ce);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: CPU Q4_G64 load failed ({err}); falling back to BF16 mmap."
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    if device_mode == DeviceMode::Gpu || device_mode == DeviceMode::Hybrid {
+        if let Some(ref loader) = state.model {
+            let label = if use_q4 { "Q4_G64 (in-situ)" } else { "BF16" };
+            let total_layers = loader.metadata().layer_count as usize;
+            let max_seq = if use_q4 { 2048 } else { 1024 };
+            let gpu_limit = if device_mode == DeviceMode::Hybrid {
+                let gpu_info = CudaDeviceInfo::detect();
+                let meta = loader.metadata();
+                let h = meta.hidden_size as u64;
+                let vocab = meta.vocab_size as u64;
+                let inter = if meta.intermediate_size > 0 {
+                    meta.intermediate_size as u64
+                } else {
+                    h * 3
+                };
+                let n_heads = meta.num_attention_heads.max(1) as u64;
+                let n_kv = if meta.num_key_value_heads > 0 {
+                    meta.num_key_value_heads as u64
+                } else {
+                    n_heads
+                };
+                let head_dim = (h / n_heads).max(1);
+                let kv_dim = n_kv * head_dim;
+                let b_per_w_scaled = if use_q4 { 53125u64 } else { 200000u64 }; // /100_000 bytes/weight
+                let weights_per_layer =
+                    (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
+                let kv_per_layer = 2 * (max_seq as u64) * kv_dim * 2; // BF16 KV cache
+                let base_embed_mb = ((vocab * h * b_per_w_scaled / 100_000) / (1024 * 1024)) + 128;
+                let vram = VramBudget::from_info(&gpu_info, 512 + base_embed_mb);
+                let mb_per_layer = ((weights_per_layer + kv_per_layer) / (1024 * 1024)).max(1);
+                let (auto_gpu, _) = vram.plan_layer_offload(total_layers, mb_per_layer);
+                Some(gpu_layer_override.unwrap_or(auto_gpu.min(total_layers)))
+            } else {
+                gpu_layer_override
+            };
+            println!(
+                "Uploading model weights to {} ({label}, max_seq={max_seq}, gpu_layers={})...",
+                device_mode.as_str().to_uppercase(),
+                gpu_limit.unwrap_or(total_layers)
+            );
+            match oktin_daemon::cuda_loader::load_resident_cuda(
+                loader.as_ref(),
+                max_seq,
+                use_q4,
+                gpu_limit,
+            ) {
+                Ok(ce) => {
+                    let vram_mb = ce.total_vram_bytes() / (1024 * 1024);
+                    println!(
+                        "CUDA engine ready: {vram_mb} MiB VRAM ({} GPU / {} CPU layers, {label})",
+                        ce.layers.len(),
+                        ce.cpu_layers.len()
+                    );
+                    state.set_cuda_engine(ce);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: CUDA upload failed ({err}); falling back to CPU execution."
+                    );
+                }
+            }
+        }
+    }
+
+    let server = match IpcServer::bind_at(&socket_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to bind IPC socket {}: {err}", socket_path.display());
+            process::exit(1);
+        }
+    };
+
+    println!(
+        "Oktin daemon listening on UDS {} (mode 0600, no TCP ports)",
+        server.path().display()
+    );
+
+    if let Err(err) = serve_server(server, state) {
+        eprintln!("Daemon stopped with error: {err}");
+        process::exit(1);
+    }
+}
+
+fn cmd_status(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    let mut client = match IpcClient::connect_at(&socket_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Daemon offline at {} ({err})", socket_path.display());
+            process::exit(1);
+        }
+    };
+
+    let _ = client.send_request(&Request {
+        id: "status-ping".to_string(),
+        method: Method::Ping,
+        model: None,
+        prompt: None,
+        target_id: None,
+    });
+    if let Ok(Some(line)) = client.read_line() {
+        println!("Ping   : {line}");
+    }
+
+    let _ = client.send_request(&Request {
+        id: "status-models".to_string(),
+        method: Method::ModelsList,
+        model: None,
+        prompt: None,
+        target_id: None,
+    });
+    if let Ok(Some(line)) = client.read_line() {
+        println!("Models : {line}");
+    }
+}
+
+fn ensure_daemon_running(
+    socket_path: &Path,
+    model_arg: &str,
+    device_opt: &str,
+    quant_opt: &str,
+) -> Result<IpcClient, String> {
+    if let Ok(client) = IpcClient::connect_at(socket_path) {
+        return Ok(client);
+    }
+
+    let exe = env::current_exe().map_err(|e| format!("failed to locate oktin binary: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("up")
+        .arg("--socket")
+        .arg(socket_path)
+        .arg("--device")
+        .arg(device_opt)
+        .arg("--quant")
+        .arg(quant_opt)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(resolved) = resolve_model_file(model_arg) {
+        cmd.arg("--model").arg(resolved);
+    } else if Path::new(model_arg).is_file() {
+        cmd.arg("--model").arg(model_arg);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("failed to auto-spawn oktin daemon: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(client) = IpcClient::connect_at(socket_path) {
+            return Ok(client);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    Err(format!(
+        "timed out waiting for oktin daemon socket at {}",
+        socket_path.display()
+    ))
+}
+
+fn stream_prompt(client: &mut IpcClient, req_id: &str, model: &str, prompt: &str) -> bool {
+    if let Err(err) = client.send_request(&Request {
+        id: req_id.to_string(),
+        method: Method::InferStream,
+        model: Some(model.to_string()),
+        prompt: Some(prompt.to_string()),
+        target_id: None,
+    }) {
+        eprintln!("Failed to send request: {err}");
+        return false;
+    }
+
+    let mut first_delta = true;
+    while let Ok(Some(line)) = client.read_line() {
+        match extract_json_string(&line, "event").as_deref() {
+            Some("delta") => {
+                if let Some(text) = extract_json_string(&line, "text") {
+                    let cleaned = if first_delta {
+                        first_delta = false;
+                        clean_debug_tags(&text)
+                    } else {
+                        text
+                    };
+                    print!("{cleaned}");
+                    let _ = io::stdout().flush();
+                }
+            }
+            Some("done") => {
+                println!();
+                return true;
+            }
+            Some("cancelled") => {
+                println!("\n[cancelled]");
+                return true;
+            }
+            _ => {
+                eprintln!("\n{line}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn cmd_run(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    let mut device_override: Option<&str> = None;
+    let mut quant_override: Option<&str> = None;
+    let mut positional = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        match arg.as_str() {
+            "--socket" | "--device" | "--quant" => {
+                skip_next = true;
+                continue;
+            }
+            "--cpu" => {
+                device_override = Some("cpu");
+                continue;
+            }
+            "--gpu" => {
+                device_override = Some("gpu");
+                continue;
+            }
+            "--hybrid" => {
+                device_override = Some("hybrid");
+                continue;
+            }
+            "--auto" => {
+                device_override = Some("auto");
+                continue;
+            }
+            "--q4" => {
+                quant_override = Some("q4");
+                continue;
+            }
+            "--bf16" => {
+                quant_override = Some("bf16");
+                continue;
+            }
+            _ => positional.push(arg.as_str()),
+        }
+    }
+
+    if positional.is_empty() {
+        eprintln!(
+            "Error: model is required. Usage: oktin run <model> [prompt] [--cpu|--gpu|--hybrid|--auto] [--q4|--bf16]"
+        );
+        process::exit(1);
+    }
+
+    let model = positional[0];
+
+    // Fast path: if the daemon is already listening on the UDS socket AND has the requested
+    // model loaded, connect immediately without spawning `nvidia-smi` (~120 ms saved).
+    // If a different model is currently mounted, restart the daemon with the requested model.
+    let mut existing_client: Option<IpcClient> = None;
+    if let Ok(mut c) = IpcClient::connect_at(&socket_path) {
+        let mut matches_model = false;
+        if c.send_request(&Request {
+            id: "run-check-model".to_string(),
+            method: Method::ModelsList,
+            model: None,
+            prompt: None,
+            target_id: None,
+        })
+        .is_ok()
+        {
+            if let Ok(Some(line)) = c.read_line() {
+                let models_slice = line
+                    .find("\"models\":")
+                    .map(|i| &line[i..])
+                    .unwrap_or(&line);
+                if let Some(loaded) = extract_json_string(models_slice, "id") {
+                    if loaded.eq_ignore_ascii_case(model) {
+                        matches_model = true;
+                    }
+                }
+            }
+        }
+        if matches_model {
+            existing_client = Some(c);
+        } else {
+            drop(c);
+            let _ = Command::new("pkill").args(["-f", "oktin up"]).status();
+            let _ = fs::remove_file(&socket_path);
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    let mut client = if let Some(c) = existing_client {
+        c
+    } else {
+        let gpu_info = CudaDeviceInfo::detect();
+        let dev_flag = parse_flag_value(args, "--device");
+        let chosen_device = device_override.or(dev_flag.as_deref()).unwrap_or(
+            if gpu_info.available && cfg!(feature = "cuda") {
+                "gpu"
+            } else {
+                "cpu"
+            },
+        );
+        let effective_device = if chosen_device == "auto" {
+            if gpu_info.available && cfg!(feature = "cuda") {
+                "gpu"
+            } else {
+                "cpu"
+            }
+        } else {
+            chosen_device
+        };
+        // Default to native Q4_G64 on all devices (CPU, Hybrid, GPU) unless --bf16 is requested.
+        let quant_flag = parse_flag_value(args, "--quant");
+        let chosen_quant = quant_override.or(quant_flag.as_deref()).unwrap_or("q4");
+        let ctx_len = if chosen_quant.eq_ignore_ascii_case("q4") {
+            2048
+        } else {
+            1024
+        };
+
+        // First-line transparency banner (Checklist Section 6: UX 1 Perintah)
+        if effective_device == "gpu" || effective_device == "hybrid" {
+            eprintln!(
+                "[oktin] {model} · {} ({}) · {} · ctx {ctx_len} · {} MB free VRAM",
+                gpu_info.name,
+                effective_device.to_uppercase(),
+                chosen_quant.to_uppercase(),
+                gpu_info.free_vram_mb
+            );
+        } else {
+            eprintln!(
+                "[oktin] {model} · CPU · {} · ctx {ctx_len}",
+                chosen_quant.to_uppercase()
+            );
+        }
+
+        match ensure_daemon_running(&socket_path, model, effective_device, chosen_quant) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+        }
+    };
+
+    if positional.len() > 1 {
+        let prompt = positional[1..].join(" ");
+        if !stream_prompt(&mut client, "run-1", model, &prompt) {
+            process::exit(1);
+        }
+        return;
+    }
+
+    println!(
+        "Oktin standalone ({model}) ready on {} — daemon stays warm. Type '/exit' to quit.",
+        socket_path.display()
+    );
+    let stdin = io::stdin();
+    let mut turn: u64 = 0;
+    loop {
+        print!("> ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break, // EOF (Ctrl+D)
+            Ok(_) => {
+                let prompt = line.trim();
+                if prompt.is_empty() {
+                    continue;
+                }
+                if prompt == "/exit" || prompt == "quit" {
+                    break;
+                }
+                turn += 1;
+                let req_id = format!("run-{turn}");
+                if !stream_prompt(&mut client, &req_id, model, prompt) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn cmd_chat(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let model = parse_flag_value(args, "--model").unwrap_or_default();
+
+    let mut prompt_parts = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--socket" || arg == "--model" {
+            skip_next = true;
+            continue;
+        }
+        prompt_parts.push(arg.as_str());
+    }
+
+    if prompt_parts.is_empty() {
+        eprintln!("Error: prompt is required. Usage: oktin chat <prompt>");
+        process::exit(1);
+    }
+
+    let prompt = prompt_parts.join(" ");
+    let mut client = match IpcClient::connect_at(&socket_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "Cannot connect to daemon at {} ({err})",
+                socket_path.display()
+            );
+            process::exit(1);
+        }
+    };
+
+    if !stream_prompt(&mut client, "chat-1", &model, &prompt) {
+        process::exit(1);
+    }
+}
+
+fn cmd_home_interactive(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    // If stdin is piped (e.g. echo "halo" | oktin), fallback directly to plain-text
+    if !io::stdin().is_terminal() {
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line).is_ok() && !line.trim().is_empty() {
+            let mut installed = discover_installed_models();
+            installed.sort_by_key(|a| std::cmp::Reverse(a.2));
+            let Some((model, _, _)) = installed.into_iter().next() else {
+                eprintln!(
+                    "Error: no models installed in ~/.local/share/oktin/models/. Run: oktin pull <hf-repo>"
+                );
+                process::exit(1);
+            };
+            let (dev, quant) = if CudaDeviceInfo::detect().available && cfg!(feature = "cuda") {
+                ("gpu", "q4")
+            } else {
+                ("cpu", "q4")
+            };
+            let mut client = match ensure_daemon_running(&socket_path, &model, dev, quant) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            };
+            stream_prompt(&mut client, "piped-1", &model, line.trim());
+            return;
+        }
+        print_usage();
+        return;
+    }
+
+    // Interactive terminal entry: launch TUI home / model picker immediately.
+    // The chosen model will be mounted into the daemon when selected in the picker.
+    let mut app = TuiApp::new(socket_path, None);
+    let _ = app.connect_ipc();
+    if let Err(err) = run_interactive_tui(app) {
+        eprintln!("TUI error: {err}");
+        process::exit(1);
+    }
+}
+
+fn cmd_list() {
+    let profile = HardwareProfile::detect();
+    let budget_mb = profile.budget.hot_ram_budget_mb;
+    let models = discover_installed_models();
+    if models.is_empty() {
+        println!("No models installed yet in ~/.local/share/oktin/models/");
+        println!("Run: oktin pull <hf-repo> (e.g. oktin pull Qwen/Qwen2.5-3B-Instruct)");
+        return;
+    }
+    println!(
+        "{:<28} {:<12} {:<12} {:<14}",
+        "NAME", "FORMAT", "SIZE", "COMPATIBILITY"
+    );
+    for (name, path, size_bytes) in models {
+        let size_mb = size_bytes / (1024 * 1024);
+        let fmt = if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n == "model.safetensors.index.json")
+            .unwrap_or(false)
+        {
+            "safetensors*"
+        } else {
+            path.extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+        };
+        let compat = if size_mb <= budget_mb {
+            "Fits RAM"
+        } else if size_mb <= budget_mb + profile.budget.spill_swap_budget_mb {
+            "Tight"
+        } else {
+            "Streaming"
+        };
+        let size_str = if size_mb >= 1024 {
+            format!("{:.1} GB", size_mb as f64 / 1024.0)
+        } else {
+            format!("{size_mb} MB")
+        };
+        println!("{:<28} {:<12} {:<12} {:<14}", name, fmt, size_str, compat);
+    }
+}
+
+fn cmd_show(args: &[String]) {
+    let Some(target) = args.first() else {
+        eprintln!("Error: model name or path is required. Example: oktin show qwen2.5-coder-1.5b");
+        process::exit(1);
+    };
+    let Some(path) = resolve_model_file(target) else {
+        eprintln!("Model '{target}' was not found on disk or ~/.local/share/oktin/models/");
+        process::exit(1);
+    };
+    match open_model_auto(&path) {
+        Ok(loader) => {
+            let meta = loader.metadata();
+            println!("Model     : {target}");
+            println!("Path      : {}", path.display());
+            println!("Format    : {:?}", meta.format);
+            println!("Layers    : {}", meta.layer_count);
+            println!("Hidden    : {}", meta.hidden_size);
+            println!(
+                "Heads     : {} (KV: {})",
+                meta.num_attention_heads, meta.num_key_value_heads
+            );
+            println!("Vocab     : {}", meta.vocab_size);
+            println!("Tensors   : {}", meta.tensor_count);
+            if let Some(q) = &meta.quantization_method {
+                println!("Quant     : {q}");
+            }
+        }
+        Err(err) => {
+            eprintln!("Failed to read model metadata: {err}");
+            process::exit(1);
+        }
+    }
+}
+
+fn read_daemon_rss_mb() -> Option<u64> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(p.join("cmdline")) {
+            let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
+            if cmdline.contains("oktin") && cmdline.contains(" up") {
+                if let Ok(status) = fs::read_to_string(p.join("status")) {
+                    for line in status.lines() {
+                        if let Some(rest) = line.strip_prefix("VmRSS:") {
+                            let kb: u64 = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            return Some((kb / 1024).max(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cmd_ps(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    let mut client = match IpcClient::connect_at(&socket_path) {
+        Ok(c) => c,
+        Err(_) => {
+            println!("No active Oktin daemon found (baseline idle 0 MB RSS).");
+            return;
+        }
+    };
+
+    let _ = client.send_request(&Request {
+        id: "ps-models".to_string(),
+        method: Method::ModelsList,
+        model: None,
+        prompt: None,
+        target_id: None,
+    });
+    if let Ok(Some(line)) = client.read_line() {
+        let models_slice = line
+            .find("\"models\":")
+            .map(|i| &line[i..])
+            .unwrap_or(&line);
+        let model_id =
+            extract_json_string(models_slice, "id").unwrap_or_else(|| "unknown".to_string());
+        let rss_mb = read_daemon_rss_mb().unwrap_or(0);
+        println!(
+            "{:<28} {:<10} {:<18} {:<14}",
+            "MODEL", "RAM", "SOCKET", "STATUS"
+        );
+        println!(
+            "{:<28} {:<10} {:<18} {:<14}",
+            model_id,
+            format!("{rss_mb} MB"),
+            socket_path.display(),
+            "Active (UDS)"
+        );
+    } else {
+        println!(
+            "Daemon active at {}, no models currently mounted.",
+            socket_path.display()
+        );
+    }
+}
+
+fn cmd_stop(args: &[String]) {
+    let socket_path = parse_flag_value(args, "--socket")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let _ = Command::new("pkill").args(["-f", "oktin up"]).status();
+    if socket_path.exists() {
+        let _ = fs::remove_file(&socket_path);
+    }
+    println!("Oktin daemon stopped & model memory released (idle baseline).");
+}
+
+fn is_safe_model_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn is_safe_hf_repo(repo: &str) -> bool {
+    if repo.is_empty() || repo.contains("..") || repo.contains('\\') || repo.contains('\0') {
+        return false;
+    }
+    let parts: Vec<&str> = repo.split('/').collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    parts.iter().all(|p| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    })
+}
+
+fn cmd_rm(args: &[String]) {
+    let Some(target) = args.first() else {
+        eprintln!("Error: model name is required. Example: oktin rm qwen2.5-coder-1.5b");
+        process::exit(1);
+    };
+    if !is_safe_model_name(target) {
+        eprintln!("Error: model name '{target}' is invalid (path traversal rejected).");
+        process::exit(1);
+    }
+    let Some(home) = env::var_os("HOME") else {
+        eprintln!("Error: HOME is not set");
+        process::exit(1);
+    };
+    let models_root = Path::new(&home).join(".local/share/oktin/models");
+    let target_path = models_root.join(target);
+    if target_path.is_symlink() || target_path.is_file() {
+        if let Err(err) = fs::remove_file(&target_path) {
+            eprintln!("Failed to remove {}: {err}", target_path.display());
+            process::exit(1);
+        }
+        println!("Model '{target}' removed successfully.");
+    } else if target_path.is_dir() {
+        if let Err(err) = fs::remove_dir_all(&target_path) {
+            eprintln!(
+                "Failed to remove directory {}: {err}",
+                target_path.display()
+            );
+            process::exit(1);
+        }
+        println!("Model '{target}' removed successfully.");
+    } else {
+        eprintln!("Model '{target}' was not found in ~/.local/share/oktin/models/");
+        process::exit(1);
+    }
+}
+
+fn cmd_pull(args: &[String]) {
+    let Some(repo) = args.first() else {
+        eprintln!("Error: HuggingFace repository is required. Example: oktin pull HuggingFaceTB/SmolLM2-135M-Instruct");
+        process::exit(1);
+    };
+    if !is_safe_hf_repo(repo) {
+        eprintln!("Error: repository '{repo}' is invalid. Use 'owner/model' without '..' or unsafe characters.");
+        process::exit(1);
+    }
+    let Some(home) = env::var_os("HOME") else {
+        eprintln!("Error: HOME is not set");
+        process::exit(1);
+    };
+    let slug = repo.split('/').next_back().unwrap_or(repo).to_lowercase();
+    if !is_safe_model_name(&slug) {
+        eprintln!("Error: slug name '{slug}' is invalid.");
+        process::exit(1);
+    }
+    let models_root = Path::new(&home).join(".local/share/oktin/models");
+    let dest_dir = models_root.join(&slug);
+    if let Err(err) = fs::create_dir_all(&dest_dir) {
+        eprintln!("Failed to create directory {}: {err}", dest_dir.display());
+        process::exit(1);
+    }
+    let download_file = |file: &str, optional: bool| -> bool {
+        let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+        let part_dest = dest_dir.join(format!("{file}.part"));
+        let final_dest = dest_dir.join(file);
+        if final_dest.exists() {
+            println!("Skipping {file} (already downloaded).");
+            return true;
+        }
+        println!("Downloading {file} from {repo}...");
+        let status = Command::new("curl")
+            .args([
+                "-fL",
+                "--proto",
+                "=https",
+                "--max-redirs",
+                "5",
+                "-C",
+                "-",
+                "--progress-bar",
+                "-o",
+            ])
+            .arg(&part_dest)
+            .arg(&url)
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                if let Err(err) = fs::rename(&part_dest, &final_dest) {
+                    eprintln!("Failed to move {file}.part to {file}: {err}");
+                    process::exit(1);
+                }
+                true
+            }
+            _ => {
+                let _ = fs::remove_file(&part_dest);
+                if optional {
+                    false
+                } else {
+                    eprintln!("Failed to download {file} from {url}");
+                    process::exit(1);
+                }
+            }
+        }
+    };
+
+    download_file("config.json", false);
+    download_file("tokenizer.json", false);
+    if !download_file("model.safetensors", true) {
+        // Large models (3B/7B/8B+) use sharded SafeTensors via model.safetensors.index.json
+        if !download_file("model.safetensors.index.json", true) {
+            eprintln!(
+                "Failed to download model.safetensors or model.safetensors.index.json from {repo}"
+            );
+            process::exit(1);
+        }
+        let index_path = dest_dir.join("model.safetensors.index.json");
+        let index_text = fs::read_to_string(&index_path).unwrap_or_default();
+        let mut shards: Vec<String> = Vec::new();
+        // Extract unique safe shard filenames matching `model-*.safetensors`
+        for token in index_text.split('"') {
+            if token.ends_with(".safetensors")
+                && !token.contains('/')
+                && !token.contains("..")
+                && !shards.iter().any(|s| s == token)
+            {
+                shards.push(token.to_string());
+            }
+        }
+        shards.sort();
+        if shards.is_empty() {
+            eprintln!("No shard files found in model.safetensors.index.json");
+            process::exit(1);
+        }
+        println!(
+            "Detected sharded SafeTensors model ({} shards).",
+            shards.len()
+        );
+        for shard in &shards {
+            download_file(shard, false);
+        }
+    }
+    println!("Completed! Model '{slug}' is ready to run with: oktin run {slug}");
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        cmd_home_interactive(&args);
+        return;
+    };
+
+    match cmd {
+        "profile" => cmd_profile(),
+        "doctor" => cmd_doctor(),
+        "up" | "serve" => cmd_up(&args[1..]),
+        "run" => cmd_run(&args[1..]),
+        "list" | "ls" => cmd_list(),
+        "ps" => cmd_ps(&args[1..]),
+        "stop" | "unload" => cmd_stop(&args[1..]),
+        "show" => cmd_show(&args[1..]),
+        "rm" => cmd_rm(&args[1..]),
+        "pull" => cmd_pull(&args[1..]),
+        "status" => cmd_status(&args[1..]),
+        "chat" => cmd_chat(&args[1..]),
+        "version" | "--version" | "-v" => println!("oktin version is 0.1.0"),
+        "help" | "--help" | "-h" => print_usage(),
+        other => {
+            eprintln!("Unknown command '{other}'\n");
+            print_usage();
+            process::exit(1);
+        }
+    }
+}

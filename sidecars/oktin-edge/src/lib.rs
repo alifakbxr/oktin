@@ -1,0 +1,719 @@
+use oktin_ipc::{extract_json_string, IpcClient, Method, Request};
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct TenantProfile {
+    pub tenant_id: String,
+    pub rps_limit: f64,
+    pub price_per_1m_tokens: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TenantUsage {
+    pub total_requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub billed_usd: f64,
+}
+
+struct TokenBucket {
+    capacity: f64,
+    tokens: f64,
+    refill_rate: f64,
+    last_update: Instant,
+}
+
+impl TokenBucket {
+    fn new(rps: f64) -> Self {
+        let cap = rps.max(1.0);
+        Self {
+            capacity: cap,
+            tokens: cap,
+            refill_rate: cap,
+            last_update: Instant::now(),
+        }
+    }
+
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_update).as_secs_f64();
+        self.last_update = now;
+        self.tokens = (self.tokens + elapsed * self.refill_rate).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub struct CommercialGateway {
+    keys: HashMap<String, TenantProfile>,
+    buckets: Mutex<HashMap<String, TokenBucket>>,
+    metering: Mutex<HashMap<String, TenantUsage>>,
+    oktin_sock: PathBuf,
+    allow_loopback_no_auth: bool,
+}
+
+impl CommercialGateway {
+    pub fn new<P: AsRef<Path>>(oktin_sock: P) -> Self {
+        Self {
+            keys: HashMap::new(),
+            buckets: Mutex::new(HashMap::new()),
+            metering: Mutex::new(HashMap::new()),
+            oktin_sock: oktin_sock.as_ref().to_path_buf(),
+            allow_loopback_no_auth: false,
+        }
+    }
+
+    pub fn set_loopback_no_auth(&mut self, allow: bool) {
+        self.allow_loopback_no_auth = allow;
+    }
+
+    pub fn allow_loopback_no_auth(&self) -> bool {
+        self.allow_loopback_no_auth
+    }
+
+    pub fn register_key(&mut self, api_key: &str, profile: TenantProfile) {
+        self.keys.insert(api_key.to_string(), profile);
+    }
+
+    pub fn authenticate(&self, header_val: Option<&str>) -> Result<TenantProfile, EdgeError> {
+        let Some(val) = header_val else {
+            return Err(EdgeError::Unauthorized("missing Authorization header"));
+        };
+        let token = val
+            .strip_prefix("Bearer ")
+            .map(str::trim)
+            .ok_or(EdgeError::Unauthorized(
+                "Authorization format must be 'Bearer <token>'",
+            ))?;
+
+        self.keys
+            .get(token)
+            .cloned()
+            .ok_or(EdgeError::Unauthorized("invalid API key"))
+    }
+
+    pub fn check_rate_limit(&self, tenant_id: &str, rps: f64) -> bool {
+        let mut buckets = self.buckets.lock().expect("mutex lock");
+        let bucket = buckets
+            .entry(tenant_id.to_string())
+            .or_insert_with(|| TokenBucket::new(rps));
+        bucket.allow()
+    }
+
+    pub fn record_tokens(
+        &self,
+        tenant: &TenantProfile,
+        prompt: u64,
+        cached: u64,
+        output: u64,
+    ) -> TenantUsage {
+        let mut map = self.metering.lock().expect("mutex lock");
+        let usage = map.entry(tenant.tenant_id.clone()).or_default();
+        usage.total_requests += 1;
+        usage.prompt_tokens += prompt;
+        usage.cached_tokens += cached;
+        usage.output_tokens += output;
+
+        // Bill only non-cached prompt tokens + output tokens
+        let chargeable_tokens = prompt.saturating_sub(cached) + output;
+        let cost = (chargeable_tokens as f64 / 1_000_000.0) * tenant.price_per_1m_tokens;
+        usage.billed_usd += cost;
+        usage.clone()
+    }
+
+    pub fn get_tenant_metering(&self, tenant_id: &str) -> Option<TenantUsage> {
+        self.metering
+            .lock()
+            .expect("mutex lock")
+            .get(tenant_id)
+            .cloned()
+    }
+
+    pub fn oktin_socket(&self) -> &Path {
+        &self.oktin_sock
+    }
+}
+
+#[derive(Debug)]
+pub enum EdgeError {
+    Io(io::Error),
+    Unauthorized(&'static str),
+    RateLimited,
+    BadGateway(String),
+    BadRequest(String),
+}
+
+impl fmt::Display for EdgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EdgeError::Io(e) => write!(f, "I/O error: {e}"),
+            EdgeError::Unauthorized(msg) => write!(f, "Unauthorized: {msg}"),
+            EdgeError::RateLimited => write!(f, "Rate limit exceeded (429)"),
+            EdgeError::BadGateway(msg) => write!(f, "Bad Gateway (502): {msg}"),
+            EdgeError::BadRequest(msg) => write!(f, "Bad Request (400): {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for EdgeError {}
+
+pub struct EdgeServer {
+    listener: TcpListener,
+    gateway: Arc<CommercialGateway>,
+}
+
+impl EdgeServer {
+    pub fn bind(addr: SocketAddr, gateway: Arc<CommercialGateway>) -> Result<Self, io::Error> {
+        let listener = TcpListener::bind(addr)?;
+        Ok(Self { listener, gateway })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, io::Error> {
+        self.listener.local_addr()
+    }
+
+    pub fn serve(&self) -> Result<(), io::Error> {
+        for stream in self.listener.incoming() {
+            let stream = stream?;
+            let gw = Arc::clone(&self.gateway);
+            std::thread::spawn(move || {
+                let _ = handle_http_connection(stream, gw);
+            });
+        }
+        Ok(())
+    }
+}
+
+fn handle_http_connection(
+    mut stream: TcpStream,
+    gw: Arc<CommercialGateway>,
+) -> Result<(), io::Error> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/plain",
+            b"invalid request line",
+        )?;
+        return Ok(());
+    }
+    let method = parts[0];
+    let path = parts[1];
+
+    let mut auth_header: Option<String> = None;
+    let mut content_length: usize = 0;
+
+    let mut header_line = String::new();
+    loop {
+        header_line.clear();
+        if reader.read_line(&mut header_line)? == 0 {
+            break;
+        }
+        let trimmed = header_line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(val) = trimmed.strip_prefix("Authorization:") {
+            auth_header = Some(val.trim().to_string());
+        } else if let Some(val) = trimmed.strip_prefix("authorization:") {
+            auth_header = Some(val.trim().to_string());
+        } else if let Some(val) = trimmed.strip_prefix("Content-Length:") {
+            content_length = val.trim().parse().unwrap_or(0);
+        } else if let Some(val) = trimmed.strip_prefix("content-length:") {
+            content_length = val.trim().parse().unwrap_or(0);
+        }
+    }
+
+    // Health check
+    if method == "GET" && (path == "/healthz" || path == "/ping") {
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            b"{\"status\":\"ok\"}",
+        )?;
+        return Ok(());
+    }
+
+    // Authenticate client (or allow unauthenticated / empty-Bearer loopback when explicitly enabled)
+    let is_loopback = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    let is_empty_auth = match auth_header.as_deref().map(str::trim) {
+        None | Some("") | Some("Bearer") => true,
+        Some(v) => v
+            .strip_prefix("Bearer ")
+            .map(|t| t.trim().is_empty())
+            .unwrap_or(false),
+    };
+    let tenant = if is_empty_auth && gw.allow_loopback_no_auth() && is_loopback {
+        TenantProfile {
+            tenant_id: "local-loopback".to_string(),
+            rps_limit: 100.0,
+            price_per_1m_tokens: 0.0,
+        }
+    } else {
+        match gw.authenticate(auth_header.as_deref()) {
+            Ok(t) => t,
+            Err(EdgeError::Unauthorized(msg)) => {
+                let body = format!("{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"code\":\"unauthorized\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+            Err(_) => {
+                write_http_response(
+                    &mut stream,
+                    500,
+                    "Internal Error",
+                    "text/plain",
+                    b"auth internal error",
+                )?;
+                return Ok(());
+            }
+        }
+    };
+
+    // Check tenant rate limit
+    if !gw.check_rate_limit(&tenant.tenant_id, tenant.rps_limit) {
+        let body = "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"requests\",\"code\":\"rate_limit_exceeded\"}}";
+        write_http_response(
+            &mut stream,
+            429,
+            "Too Many Requests",
+            "application/json",
+            body.as_bytes(),
+        )?;
+        return Ok(());
+    }
+
+    // Route: GET /v1/models
+    if method == "GET" && path == "/v1/models" {
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+        let _ = ipc.send_request(&Request {
+            id: "edge-models".to_string(),
+            method: Method::ModelsList,
+            model: None,
+            prompt: None,
+            target_id: None,
+        });
+
+        let mut models_json = "[]".to_string();
+        if let Ok(Some(line)) = ipc.read_line() {
+            if let Some(idx) = line.find("\"models\":[") {
+                if let Some(end) = line.rfind(']') {
+                    models_json = line[idx + 9..=end].to_string();
+                }
+            }
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let body = format!("{{\"object\":\"list\",\"data\":{models_json},\"created\":{now}}}");
+        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: GET /v1/metering
+    if method == "GET" && path == "/v1/metering" {
+        let usage = gw
+            .get_tenant_metering(&tenant.tenant_id)
+            .unwrap_or_default();
+        let body = format!(
+            "{{\"tenant_id\":\"{}\",\"total_requests\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"output_tokens\":{},\"billed_usd\":{:.6}}}",
+            tenant.tenant_id,
+            usage.total_requests,
+            usage.prompt_tokens,
+            usage.cached_tokens,
+            usage.output_tokens,
+            usage.billed_usd
+        );
+        write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
+        return Ok(());
+    }
+
+    // Route: POST /v1/chat/completions
+    if method == "POST" && path == "/v1/chat/completions" {
+        const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB DoS cap
+        if content_length > MAX_BODY_BYTES {
+            let body = "{\"error\":{\"message\":\"Request body exceeds 16 MiB limit\",\"type\":\"invalid_request_error\"}}";
+            write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes)?;
+        let body_str = String::from_utf8_lossy(&body_bytes);
+
+        let model = extract_json_string(&body_str, "model");
+        let is_stream =
+            body_str.contains("\"stream\":true") || body_str.contains("\"stream\": true");
+        let prompt = extract_prompt_from_messages(&body_str);
+
+        if prompt.is_empty() {
+            let body = "{\"error\":{\"message\":\"prompt or messages are required\",\"type\":\"invalid_request_error\"}}";
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+
+        let mut ipc = match IpcClient::connect_at(gw.oktin_socket()) {
+            Ok(c) => c,
+            Err(e) => {
+                let body =
+                    format!("{{\"error\":{{\"message\":\"Cannot connect to Oktin UDS: {e}\"}}}}");
+                write_http_response(
+                    &mut stream,
+                    502,
+                    "Bad Gateway",
+                    "application/json",
+                    body.as_bytes(),
+                )?;
+                return Ok(());
+            }
+        };
+
+        let req_id = format!("chatcmpl-{}", now_nanos());
+        // Forward sampling parameters (temperature, top_p, top_k, repeat_penalty, seed) if present
+        let mut samp_parts: Vec<String> = Vec::new();
+        for key in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "repeat_penalty",
+            "seed",
+            "max_tokens",
+        ] {
+            if let Some(v) = parse_num_field(&body_str, key) {
+                samp_parts.push(format!("{key}={v}"));
+            }
+        }
+        if !samp_parts.is_empty() {
+            let _ = ipc.send_request(&Request {
+                id: format!("{req_id}-cfg"),
+                method: Method::SessionConfig,
+                model: model.clone(),
+                prompt: Some(samp_parts.join(";")),
+                target_id: None,
+            });
+            let _ = ipc.read_line();
+        }
+        let ipc_req = Request {
+            id: req_id.clone(),
+            method: Method::InferStream,
+            model: model.clone(),
+            prompt: Some(prompt),
+            target_id: None,
+        };
+        if let Err(e) = ipc.send_request(&ipc_req) {
+            let body = format!("{{\"error\":{{\"message\":\"IPC request failed: {e}\"}}}}");
+            write_http_response(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "application/json",
+                body.as_bytes(),
+            )?;
+            return Ok(());
+        }
+
+        if is_stream {
+            // Write SSE headers
+            let sse_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+            stream.write_all(sse_header.as_bytes())?;
+            stream.flush()?;
+
+            let created = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let model_escaped = oktin_ipc::escape_json(model.as_deref().unwrap_or("oktin-default"));
+            let mut prompt_tok = 0u64;
+            let mut cached_tok = 0u64;
+            let mut output_tok = 0u64;
+
+            while let Ok(Some(line)) = ipc.read_line() {
+                match extract_json_string(&line, "event").as_deref() {
+                    Some("delta") => {
+                        let text = extract_json_string(&line, "text").unwrap_or_default();
+                        let sse_chunk = format!(
+                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                            req_id,
+                            created,
+                            model_escaped,
+                            oktin_ipc::escape_json(&text)
+                        );
+                        if stream.write_all(sse_chunk.as_bytes()).is_err()
+                            || stream.flush().is_err()
+                        {
+                            // Client disconnected early; cancel the active generation immediately
+                            // so the daemon releases its lock for the next request.
+                            if let Ok(mut cancel_ipc) = IpcClient::connect_at(gw.oktin_socket()) {
+                                let _ = cancel_ipc.send_request(&Request {
+                                    id: format!("{req_id}-cancel"),
+                                    method: Method::InferCancel,
+                                    model: None,
+                                    prompt: None,
+                                    target_id: Some(req_id.clone()),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                    Some("done") => {
+                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
+                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        let stop_chunk = format!(
+                            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                            req_id,
+                            created,
+                            model_escaped,
+                            prompt_tok,
+                            output_tok,
+                            prompt_tok + output_tok
+                        );
+                        let _ = stream.write_all(stop_chunk.as_bytes());
+                        let _ = stream.write_all(b"data: [DONE]\n\n");
+                        let _ = stream.flush();
+                        break;
+                    }
+                    Some("cancelled") => {
+                        let _ = stream.write_all(b"data: [DONE]\n\n");
+                        let _ = stream.flush();
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+
+            gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
+            return Ok(());
+        } else {
+            // Buffered single JSON response
+            let mut full_text = String::new();
+            let mut prompt_tok = 0u64;
+            let mut cached_tok = 0u64;
+            let mut output_tok = 0u64;
+
+            while let Ok(Some(line)) = ipc.read_line() {
+                match extract_json_string(&line, "event").as_deref() {
+                    Some("delta") => {
+                        if let Some(text) = extract_json_string(&line, "text") {
+                            full_text.push_str(&text);
+                        }
+                    }
+                    Some("done") => {
+                        prompt_tok = parse_u64_field(&line, "prompt_tokens").unwrap_or(0);
+                        cached_tok = parse_u64_field(&line, "cached_tokens").unwrap_or(0);
+                        output_tok = parse_u64_field(&line, "output_tokens").unwrap_or(0);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+
+            gw.record_tokens(&tenant, prompt_tok, cached_tok, output_tok);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let resp_json = format!(
+                "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                req_id,
+                now,
+                oktin_ipc::escape_json(model.as_deref().unwrap_or("oktin-default")),
+                oktin_ipc::escape_json(&full_text),
+                prompt_tok,
+                cached_tok,
+                output_tok,
+                prompt_tok + output_tok
+            );
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                resp_json.as_bytes(),
+            )?;
+            return Ok(());
+        }
+    }
+
+    write_http_response(
+        &mut stream,
+        404,
+        "Not Found",
+        "application/json",
+        b"{\"error\":\"endpoint not found\"}",
+    )?;
+    Ok(())
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    status_text: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), io::Error> {
+    let header = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn extract_prompt_from_messages(json: &str) -> String {
+    if let Some(p) = extract_json_string(json, "prompt") {
+        return p;
+    }
+    // Reverse scan for last user message (handles both compact and spaced JSON, plus multipart text arrays)
+    let user_pos = json
+        .rfind("\"role\":\"user\"")
+        .or_else(|| json.rfind("\"role\": \"user\""));
+    if let Some(pos) = user_pos {
+        let slice = &json[pos..];
+        if let Some(content) = extract_json_string(slice, "content") {
+            return content;
+        }
+        if let Some(text) = extract_json_string(slice, "text") {
+            return text;
+        }
+    }
+    // Fallback: last text or content field anywhere in the payload
+    extract_json_string(json, "content")
+        .or_else(|| extract_json_string(json, "text"))
+        .unwrap_or_default()
+}
+
+fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
+    let pattern = format!("\"{key}\":");
+    let pos = json.find(&pattern)?;
+    let rest = &json[pos + pattern.len()..];
+    let num_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    num_str.parse().ok()
+}
+
+fn parse_num_field(json: &str, key: &str) -> Option<String> {
+    let pattern = format!("\"{key}\":");
+    let pos = json.find(&pattern)?;
+    let rest = json[pos + pattern.len()..].trim_start();
+    let num_str: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    if num_str.is_empty() {
+        None
+    } else {
+        Some(num_str)
+    }
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oktin_ipc::default_socket_path;
+
+    #[test]
+    fn test_auth_and_metering_calculation() {
+        let mut gw = CommercialGateway::new(default_socket_path());
+        gw.register_key(
+            "sk-secret-123",
+            TenantProfile {
+                tenant_id: "acme-corp".to_string(),
+                rps_limit: 10.0,
+                price_per_1m_tokens: 2.0, // $2.00 per 1M tokens
+            },
+        );
+
+        // Good auth
+        let tenant = gw
+            .authenticate(Some("Bearer sk-secret-123"))
+            .expect("auth ok");
+        assert_eq!(tenant.tenant_id, "acme-corp");
+
+        // Bad auth
+        let err = gw.authenticate(Some("Bearer wrong-key")).unwrap_err();
+        assert!(matches!(err, EdgeError::Unauthorized(_)));
+
+        // Record tokens: 1000 prompt (500 cached) + 500 output = 1000 chargeable tokens
+        let usage = gw.record_tokens(&tenant, 1000, 500, 500);
+        assert_eq!(usage.total_requests, 1);
+        assert_eq!(usage.prompt_tokens, 1000);
+        assert_eq!(usage.cached_tokens, 500);
+        assert_eq!(usage.output_tokens, 500);
+        assert!((usage.billed_usd - 0.002).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_rate_limiter() {
+        let gw = CommercialGateway::new(default_socket_path());
+        // 2 RPS limit
+        assert!(gw.check_rate_limit("t1", 2.0));
+        assert!(gw.check_rate_limit("t1", 2.0));
+        // 3rd rapid request should be rejected
+        assert!(!gw.check_rate_limit("t1", 2.0));
+    }
+}

@@ -1,0 +1,6 @@
+/target/
+/docs/
+**/*.rs.bk
+*.sock
+.DS_Store
+.oktin/

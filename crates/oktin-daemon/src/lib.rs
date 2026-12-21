@@ -1,0 +1,736 @@
+pub mod cuda_loader;
+
+use oktin_core::{BpeTokenizer, EngineError, TransformerEngine};
+use oktin_hw::HardwareProfile;
+use oktin_ipc::{
+    format_cancelled, format_delta, format_done, format_error, format_models_list, format_pong,
+    format_preflight_rejected, IpcError, IpcServer, Method, ModelDescriptor, Request, TokenUsage,
+};
+use oktin_loader::{open_model_auto, MappedModel, ModelFormatLoader};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+pub struct DaemonState {
+    pub profile: HardwareProfile,
+    pub model: Option<Box<dyn ModelFormatLoader>>,
+    pub tokenizer: Option<BpeTokenizer>,
+    pub model_name: String,
+    pub engine: Mutex<TransformerEngine>,
+    pub cpu_q4_engine: Mutex<Option<oktin_core::CpuResidentEngine>>,
+    #[cfg(feature = "cuda")]
+    pub cuda_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
+    pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl DaemonState {
+    pub fn new(profile: HardwareProfile, model: Option<MappedModel>, model_name: String) -> Self {
+        let loader = model.map(|m| Box::new(m) as Box<dyn ModelFormatLoader>);
+        Self::with_loader(profile, loader, None, model_name)
+    }
+
+    pub fn with_loader(
+        profile: HardwareProfile,
+        model: Option<Box<dyn ModelFormatLoader>>,
+        tokenizer: Option<BpeTokenizer>,
+        model_name: String,
+    ) -> Self {
+        let cold_dir = oktin_ipc::default_socket_path()
+            .parent()
+            .map(|p| p.join("oktin_cold_kv"));
+        let engine = TransformerEngine::from_loader_profile(&profile, model.as_deref(), cold_dir);
+
+        Self {
+            profile,
+            model,
+            tokenizer,
+            model_name,
+            engine: Mutex::new(engine),
+            cpu_q4_engine: Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            cuda_engine: Mutex::new(None),
+            active_requests: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn set_cpu_q4_engine(&self, engine: oktin_core::CpuResidentEngine) {
+        if let Ok(mut g) = self.cpu_q4_engine.lock() {
+            *g = Some(engine);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn set_cuda_engine(&self, engine: oktin_cuda::resident::ResidentCudaEngine) {
+        if let Ok(mut g) = self.cuda_engine.lock() {
+            *g = Some(engine);
+        }
+    }
+
+    pub fn descriptors(&self) -> Vec<ModelDescriptor> {
+        let mut list = Vec::new();
+        if let Some(m) = &self.model {
+            let meta = m.metadata();
+            list.push(ModelDescriptor {
+                id: self.model_name.clone(),
+                context_len: meta.hidden_size.max(2048),
+                quantization: meta
+                    .quantization_method
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", meta.format)),
+            });
+        }
+        for (name, _, _) in discover_installed_models() {
+            if !list.iter().any(|d| d.id == name) {
+                list.push(ModelDescriptor {
+                    id: name,
+                    context_len: 2048,
+                    quantization: "safetensors".to_string(),
+                });
+            }
+        }
+        list
+    }
+
+    fn register_request(&self, id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_requests.lock() {
+            map.insert(id.to_string(), Arc::clone(&flag));
+        }
+        flag
+    }
+
+    fn unregister_request(&self, id: &str) {
+        if let Ok(mut map) = self.active_requests.lock() {
+            map.remove(id);
+        }
+    }
+
+    fn cancel_request(&self, target_id: &str) -> bool {
+        if let Ok(map) = self.active_requests.lock() {
+            if let Some(flag) = map.get(target_id) {
+                flag.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn serve_server(server: IpcServer, state: Arc<DaemonState>) -> Result<(), IpcError> {
+    loop {
+        let stream = server.accept()?;
+        let state_ref = Arc::clone(&state);
+        thread::spawn(move || {
+            handle_connection(stream, state_ref);
+        });
+    }
+}
+
+pub fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let writer = Arc::new(Mutex::new(writer_stream));
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break, // EOF
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match Request::parse_ndjson_line(trimmed) {
+                    Ok(req) => {
+                        if req.method == Method::InferStream {
+                            // Spawn stream execution so infer.cancel on the same connection is processed immediately.
+                            let state_cloned = Arc::clone(&state);
+                            let writer_cloned = Arc::clone(&writer);
+                            thread::spawn(move || {
+                                dispatch_request(req, &state_cloned, &writer_cloned);
+                            });
+                        } else {
+                            dispatch_request(req, &state, &writer);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_error("unknown", "invalid_request", &err.to_string());
+                        let _ = write_ndjson_line(&writer, &msg);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn tokenize_words(text: &str) -> Vec<u32> {
+    text.split_whitespace()
+        .map(|word| {
+            let mut h = 5381u32;
+            for b in word.bytes() {
+                h = ((h << 5).wrapping_add(h)).wrapping_add(b as u32);
+            }
+            h % 1000
+        })
+        .collect()
+}
+
+fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<UnixStream>>) {
+    match req.method {
+        Method::Ping => {
+            let _ = write_ndjson_line(writer, &format_pong(&req.id));
+        }
+        Method::ModelsList => {
+            let models = state.descriptors();
+            let _ = write_ndjson_line(writer, &format_models_list(&req.id, &models));
+        }
+        Method::SessionClear => {
+            if let Ok(mut engine_guard) = state.engine.lock() {
+                engine_guard.clear_session_kv();
+            }
+            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
+                if let Some(ref mut ce) = *cq {
+                    ce.clear_kv();
+                }
+            }
+            #[cfg(feature = "cuda")]
+            if let Ok(mut cg) = state.cuda_engine.lock() {
+                if let Some(ref mut ce) = *cg {
+                    ce.clear_kv();
+                }
+            }
+            let _ = write_ndjson_line(writer, &format_pong(&req.id));
+        }
+        Method::SessionConfig => {
+            let mut cfg = oktin_core::cpu_engine::SamplingConfig::default();
+            if let Some(spec) = req.prompt.as_deref() {
+                for pair in spec.split(';') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        match k.trim() {
+                            "temperature" => {
+                                if let Ok(f) = v.trim().parse::<f32>() {
+                                    cfg.temperature = f.clamp(0.0, 2.0);
+                                }
+                            }
+                            "top_p" => {
+                                if let Ok(f) = v.trim().parse::<f32>() {
+                                    cfg.top_p = f.clamp(0.01, 1.0);
+                                }
+                            }
+                            "top_k" => {
+                                if let Ok(n) = v.trim().parse::<usize>() {
+                                    cfg.top_k = n;
+                                }
+                            }
+                            "repeat_penalty" => {
+                                if let Ok(f) = v.trim().parse::<f32>() {
+                                    cfg.repeat_penalty = f.clamp(1.0, 2.0);
+                                }
+                            }
+                            "seed" => {
+                                if let Ok(s) = v.trim().parse::<u64>() {
+                                    cfg.seed = s;
+                                }
+                            }
+                            "max_tokens" | "num_predict" => {
+                                if let Ok(m) = v.trim().parse::<usize>() {
+                                    cfg.max_tokens = m.clamp(1, 2048);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
+                if let Some(ref mut ce) = *cq {
+                    ce.set_sampling(cfg);
+                }
+            }
+            #[cfg(feature = "cuda")]
+            if let Ok(mut cg) = state.cuda_engine.lock() {
+                if let Some(ref mut ce) = *cg {
+                    ce.set_sampling(cfg);
+                }
+            }
+            let _ = write_ndjson_line(writer, &format_pong(&req.id));
+        }
+        Method::InferCancel => {
+            let target = req.target_id.as_deref().unwrap_or("");
+            if target.is_empty() {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(&req.id, "missing_target_id", "target_id is required"),
+                );
+                return;
+            }
+            let cancelled = state.cancel_request(target);
+            if cancelled {
+                let _ = write_ndjson_line(writer, &format_cancelled(&req.id, target));
+            } else {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(
+                        &req.id,
+                        "not_found",
+                        &format!("active request '{target}' not found"),
+                    ),
+                );
+            }
+        }
+        Method::InferStream => {
+            let prompt = req.prompt.as_deref().unwrap_or("");
+            if prompt.is_empty() {
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(&req.id, "missing_prompt", "prompt is required"),
+                );
+                return;
+            }
+
+            let cancel_flag = state.register_request(&req.id);
+            let started = Instant::now();
+
+            let token_ids = if let Some(tok) = &state.tokenizer {
+                if prompt.contains("<|im_start|>") {
+                    // Already formatted as multi-turn ChatML (e.g. from oktin-tui); do not double-wrap!
+                    tok.encode_with_special(prompt)
+                } else {
+                    let formatted = tok.format_chatml(None, prompt);
+                    tok.encode_with_special(&formatted)
+                }
+            } else {
+                tokenize_words(prompt)
+            };
+
+            if let Some(loader) = &state.model {
+                let eos_id = state
+                    .tokenizer
+                    .as_ref()
+                    .and_then(|t| t.encode_special("<|im_end|>").or_else(|| t.eos_token_id()))
+                    .or_else(|| loader.metadata().eos_token_id);
+
+                #[cfg(feature = "cuda")]
+                {
+                    if let Ok(mut cg) = state.cuda_engine.lock() {
+                        if let Some(ref mut ce) = *cg {
+                            let mut ttft_ms: u64 = 0;
+                            let mut first = true;
+                            let mut cancelled = false;
+                            let max_new = ce.sampling.max_tokens.clamp(1, 2048);
+                            let gpu_res =
+                                ce.generate_stream(&token_ids, max_new, eos_id, |tok_id| {
+                                    if cancel_flag.load(Ordering::SeqCst) {
+                                        cancelled = true;
+                                        return false;
+                                    }
+                                    if first {
+                                        ttft_ms = started.elapsed().as_millis() as u64;
+                                        first = false;
+                                    }
+                                    let piece = if let Some(tok) = &state.tokenizer {
+                                        tok.decode(&[tok_id])
+                                    } else {
+                                        format!("<tok{tok_id}> ")
+                                    };
+                                    write_ndjson_line(writer, &format_delta(&req.id, &piece))
+                                        .is_ok()
+                                });
+                            state.unregister_request(&req.id);
+                            if cancelled {
+                                let _ =
+                                    write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
+                                return;
+                            }
+                            match gpu_res {
+                                Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                                    let _ = write_ndjson_line(
+                                        writer,
+                                        &format_done(
+                                            &req.id,
+                                            TokenUsage {
+                                                prompt_tokens: token_ids.len() as u64,
+                                                cached_tokens: cached_tokens as u64,
+                                                output_tokens: output_tokens as u64,
+                                                ttft_ms,
+                                            },
+                                        ),
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = write_ndjson_line(
+                                        writer,
+                                        &format_error(&req.id, "cuda_error", &err.to_string()),
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                if let Ok(mut cq) = state.cpu_q4_engine.lock() {
+                    if let Some(ref mut ce) = *cq {
+                        let mut ttft_ms: u64 = 0;
+                        let mut first = true;
+                        let mut cancelled = false;
+                        let max_new = ce.sampling.max_tokens.clamp(1, 2048);
+                        let (cached_tokens, _new_prefill, output_tokens) =
+                            ce.generate_stream(&token_ids, max_new, eos_id, |tok_id| {
+                                if cancel_flag.load(Ordering::SeqCst) {
+                                    cancelled = true;
+                                    return false;
+                                }
+                                if first {
+                                    ttft_ms = started.elapsed().as_millis() as u64;
+                                    first = false;
+                                }
+                                let piece = if let Some(tok) = &state.tokenizer {
+                                    tok.decode(&[tok_id])
+                                } else {
+                                    format!("<tok{tok_id}> ")
+                                };
+                                write_ndjson_line(writer, &format_delta(&req.id, &piece)).is_ok()
+                            });
+                        state.unregister_request(&req.id);
+                        if cancelled {
+                            let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
+                        } else {
+                            let _ = write_ndjson_line(
+                                writer,
+                                &format_done(
+                                    &req.id,
+                                    TokenUsage {
+                                        prompt_tokens: token_ids.len() as u64,
+                                        cached_tokens: cached_tokens as u64,
+                                        output_tokens: output_tokens as u64,
+                                        ttft_ms,
+                                    },
+                                ),
+                            );
+                        }
+                        return;
+                    }
+                }
+
+                let mut engine_guard = match state.engine.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        let _ = write_ndjson_line(
+                            writer,
+                            &format_error(&req.id, "engine_lock_error", "failed to acquire engine"),
+                        );
+                        state.unregister_request(&req.id);
+                        return;
+                    }
+                };
+                let mut ttft_ms: u64 = 0;
+                let mut first = true;
+                let mut cancelled = false;
+                let layer_streaming = matches!(
+                    state.profile.policy.madvise,
+                    oktin_hw::MadviseHint::Sequential
+                );
+
+                let stream_res = engine_guard.generate_stream_with_loader(
+                    loader.as_ref(),
+                    None,
+                    &state.model_name,
+                    &token_ids,
+                    512,
+                    eos_id,
+                    layer_streaming,
+                    |tok_id| {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            return false;
+                        }
+                        if first {
+                            ttft_ms = started.elapsed().as_millis() as u64;
+                            first = false;
+                        }
+                        let piece = if let Some(tok) = &state.tokenizer {
+                            tok.decode(&[tok_id])
+                        } else {
+                            format!("<tok{tok_id}> ")
+                        };
+                        write_ndjson_line(writer, &format_delta(&req.id, &piece)).is_ok()
+                    },
+                );
+
+                state.unregister_request(&req.id);
+
+                if cancelled {
+                    let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
+                    return;
+                }
+
+                match stream_res {
+                    Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                        let _ = write_ndjson_line(
+                            writer,
+                            &format_done(
+                                &req.id,
+                                TokenUsage {
+                                    prompt_tokens: token_ids.len() as u64,
+                                    cached_tokens: cached_tokens as u64,
+                                    output_tokens: output_tokens as u64,
+                                    ttft_ms,
+                                },
+                            ),
+                        );
+                    }
+                    Err(EngineError::PreFlightBudgetExceeded {
+                        estimated_mb,
+                        budget_mb,
+                        suggestion,
+                    }) => {
+                        let _ = write_ndjson_line(
+                            writer,
+                            &format_preflight_rejected(
+                                &req.id,
+                                &format!(
+                                    "ram_budget_exceeded (estimated {estimated_mb} MB > budget {budget_mb} MB)"
+                                ),
+                                suggestion,
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = write_ndjson_line(
+                            writer,
+                            &format_error(&req.id, "engine_forward_error", &err.to_string()),
+                        );
+                    }
+                }
+                return;
+            }
+
+            state.unregister_request(&req.id);
+            let _ = write_ndjson_line(
+                writer,
+                &format_error(
+                    &req.id,
+                    "no_model_loaded",
+                    "No model weights loaded. Start daemon with --model <name|path> or install one with 'oktin pull <hf-repo>'.",
+                ),
+            );
+        }
+        Method::Unknown(other) => {
+            let _ = write_ndjson_line(
+                writer,
+                &format_error(
+                    &req.id,
+                    "unknown_method",
+                    &format!("unsupported method '{other}'"),
+                ),
+            );
+        }
+    }
+}
+
+fn write_ndjson_line(writer: &Arc<Mutex<UnixStream>>, line: &str) -> std::io::Result<()> {
+    let mut guard = writer
+        .lock()
+        .map_err(|_| std::io::Error::other("writer mutex poisoned"))?;
+    guard.write_all(line.as_bytes())?;
+    guard.write_all(b"\n")?;
+    guard.flush()?;
+    Ok(())
+}
+
+pub fn load_optional_model(path: Option<&Path>) -> Result<(Option<MappedModel>, String), String> {
+    match path {
+        Some(p) => {
+            let mapped = MappedModel::open(p).map_err(|e| format!("failed to load model: {e}"))?;
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("custom-model")
+                .to_string();
+            Ok((Some(mapped), name))
+        }
+        None => Ok((None, "oktin-v0.1".to_string())),
+    }
+}
+
+pub type LoadedModelBundle = (
+    Option<Box<dyn ModelFormatLoader>>,
+    Option<BpeTokenizer>,
+    String,
+);
+
+/// Resolves model path from direct path, model ID in ~/.local/share/oktin/models,
+/// or auto-detects the first installed model in ~/.local/share/oktin/models.
+pub fn resolve_model_file(name_or_path: &str) -> Option<std::path::PathBuf> {
+    let p = Path::new(name_or_path);
+    if p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    if p.is_dir() {
+        if let Some(target) = find_tensor_file_in_dir(p) {
+            return Some(target);
+        }
+    }
+
+    // Check ~/.local/share/oktin/models/<name_or_path>
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = Path::new(&home).join(".local/share/oktin/models");
+        let candidate_dir = base.join(name_or_path);
+        if candidate_dir.is_dir() {
+            if let Some(target) = find_tensor_file_in_dir(&candidate_dir) {
+                return Some(target);
+            }
+        }
+        let candidate_file = base.join(format!("{name_or_path}.safetensors"));
+        if candidate_file.is_file() {
+            return Some(candidate_file);
+        }
+        let candidate_oktin = base.join(format!("{name_or_path}.oktin"));
+        if candidate_oktin.is_file() {
+            return Some(candidate_oktin);
+        }
+    }
+    None
+}
+
+fn find_tensor_file_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
+    let sharded_idx = dir.join("model.safetensors.index.json");
+    if sharded_idx.is_file() {
+        return Some(sharded_idx);
+    }
+    let default_st = dir.join("model.safetensors");
+    if default_st.is_file() {
+        return Some(default_st);
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                    if ext == "safetensors" || ext == "oktin" {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discovers all installed models in ~/.local/share/oktin/models/
+pub fn discover_installed_models() -> Vec<(String, std::path::PathBuf, u64)> {
+    let mut out = Vec::new();
+    let Some(home) = std::env::var_os("HOME") else {
+        return out;
+    };
+    let base = Path::new(&home).join(".local/share/oktin/models");
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return out;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if let Some(tensor_file) = find_tensor_file_in_dir(&path) {
+                let is_sharded = tensor_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n == "model.safetensors.index.json")
+                    .unwrap_or(false);
+                let size = if is_sharded {
+                    std::fs::read_dir(&path)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|e| {
+                            e.path()
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .map(|ext| ext == "safetensors")
+                                .unwrap_or(false)
+                        })
+                        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                        .sum()
+                } else {
+                    std::fs::metadata(&tensor_file)
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                };
+                out.push((name, tensor_file, size));
+            }
+        } else if path.is_file() {
+            if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                if ext == "safetensors" || ext == "oktin" {
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&name)
+                        .to_string();
+                    out.push((stem, path, size));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn load_optional_model_auto(path: Option<&Path>) -> Result<LoadedModelBundle, String> {
+    let resolved_path = match path {
+        Some(p) => {
+            if p.is_file() {
+                Some(p.to_path_buf())
+            } else if p.is_dir() {
+                find_tensor_file_in_dir(p)
+            } else {
+                resolve_model_file(&p.to_string_lossy())
+            }
+        }
+        None => {
+            // Auto-detect first installed model if available
+            discover_installed_models()
+                .first()
+                .map(|(_, p, _)| p.clone())
+        }
+    };
+
+    match resolved_path {
+        Some(p) => {
+            let loader = open_model_auto(&p)
+                .map_err(|e| format!("failed to load model at {}: {e}", p.display()))?;
+            let tokenizer = p.parent().and_then(|dir| {
+                let tok_path = dir.join("tokenizer.json");
+                if tok_path.is_file() {
+                    BpeTokenizer::from_file(&tok_path).ok()
+                } else {
+                    None
+                }
+            });
+            let name = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|&n| n != "models" && !n.is_empty())
+                .unwrap_or_else(|| {
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("custom-model")
+                })
+                .to_string();
+            Ok((Some(loader), tokenizer, name))
+        }
+        None => Ok((None, None, "oktin-v0.1".to_string())),
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "oktin-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oktin-loader = { path = "../crates/oktin-loader" }
+oktin-core = { path = "../crates/oktin-core" }
+
+[[bin]]
+name = "fuzz_loader"
+path = "fuzz_targets/fuzz_loader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tokenizer"
+path = "fuzz_targets/fuzz_tokenizer.rs"
+test = false
+doc = false
+bench = false

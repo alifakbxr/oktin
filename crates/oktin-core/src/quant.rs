@@ -1,0 +1,263 @@
+//! Native non-GGUF symmetric group-wise 4-bit quantization (`Q4_G64`, group size = 64).
+//!
+//! Packing layout (matches `crates/oktin-cuda/kernels/oktin_kernels.cu`):
+//! - 2 signed 4-bit weights `q in [-8, 7]` per byte, stored unsigned `u = q + 8`:
+//!   `byte = (u0 & 0x0F) | ((u1 & 0x0F) << 4)`.
+//! - 1 `f32` scale per group of 64 weights (`scale = max_abs / 7.0`).
+//! - Effective size: `0.5625 bytes/weight` (3.55x smaller than BF16).
+
+pub const Q4_GROUP_SIZE: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct Q4Matrix {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    /// `[out_dim, in_dim / 2]`
+    pub packed: Vec<u8>,
+    /// `[out_dim, in_dim / 64]`
+    pub scales: Vec<f32>,
+}
+
+#[inline]
+fn bf16_bytes_to_f32(lo: u8, hi: u8) -> f32 {
+    f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16)
+}
+
+impl Q4Matrix {
+    /// Quantizes a row-major BF16 weight matrix `[out_dim, in_dim]` into `Q4_G64`.
+    pub fn from_bf16_bytes(raw_bf16: &[u8], out_dim: usize, in_dim: usize) -> Option<Self> {
+        if !in_dim.is_multiple_of(Q4_GROUP_SIZE) || raw_bf16.len() < out_dim * in_dim * 2 {
+            return None;
+        }
+        let groups_per_row = in_dim / Q4_GROUP_SIZE;
+        let packed_per_row = in_dim / 2;
+        let mut packed = vec![0u8; out_dim * packed_per_row];
+        let mut scales = vec![0.0f32; out_dim * groups_per_row];
+
+        for row in 0..out_dim {
+            let row_bytes = &raw_bf16[row * in_dim * 2..(row + 1) * in_dim * 2];
+            let row_packed = &mut packed[row * packed_per_row..(row + 1) * packed_per_row];
+            let row_scales = &mut scales[row * groups_per_row..(row + 1) * groups_per_row];
+
+            for g in 0..groups_per_row {
+                let base = g * Q4_GROUP_SIZE;
+                let mut max_abs = 0.0f32;
+                for k in 0..Q4_GROUP_SIZE {
+                    let b = (base + k) * 2;
+                    let v = bf16_bytes_to_f32(row_bytes[b], row_bytes[b + 1]).abs();
+                    if v > max_abs {
+                        max_abs = v;
+                    }
+                }
+                let scale = if max_abs > 0.0 { max_abs / 7.0 } else { 1.0 };
+                let inv_scale = 1.0 / scale;
+                row_scales[g] = scale;
+
+                for pair in 0..(Q4_GROUP_SIZE / 2) {
+                    let b0 = (base + pair * 2) * 2;
+                    let b1 = (base + pair * 2 + 1) * 2;
+                    let v0 = bf16_bytes_to_f32(row_bytes[b0], row_bytes[b0 + 1]);
+                    let v1 = bf16_bytes_to_f32(row_bytes[b1], row_bytes[b1 + 1]);
+                    let q0 = (v0 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
+                    let q1 = (v1 * inv_scale).round().clamp(-8.0, 7.0) as i32 + 8;
+                    row_packed[g * 32 + pair] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+                }
+            }
+        }
+
+        Some(Self {
+            out_dim,
+            in_dim,
+            packed,
+            scales,
+        })
+    }
+
+    /// Computes `out = self @ x` using scalar/auto-vectorized grouped dot product.
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.out_dim];
+        self.matvec_into(x, &mut out);
+        out
+    }
+
+    pub fn matvec_into(&self, x: &[f32], out: &mut [f32]) {
+        let packed_per_row = self.in_dim / 2;
+        let groups_per_row = self.in_dim / Q4_GROUP_SIZE;
+
+        for (row, dst) in out.iter_mut().enumerate().take(self.out_dim) {
+            let row_packed = &self.packed[row * packed_per_row..(row + 1) * packed_per_row];
+            let row_scales = &self.scales[row * groups_per_row..(row + 1) * groups_per_row];
+            *dst = dot_q4_g64_row(row_packed, row_scales, x);
+        }
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.packed.len() + self.scales.len() * std::mem::size_of::<f32>()
+    }
+}
+
+/// Computes the dot product between one `Q4_G64` row and an `f32` activation vector.
+#[inline]
+pub fn dot_q4_g64_row(packed_row: &[u8], scales_row: &[f32], x: &[f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (g, &scale) in scales_row.iter().enumerate() {
+        let p_base = g * 32;
+        let x_base = g * Q4_GROUP_SIZE;
+        let mut gsum = 0.0f32;
+        for pair in 0..32 {
+            let byte = packed_row[p_base + pair];
+            let q0 = ((byte & 0x0F) as i32 - 8) as f32;
+            let q1 = (((byte >> 4) & 0x0F) as i32 - 8) as f32;
+            gsum += q0 * x[x_base + pair * 2] + q1 * x[x_base + pair * 2 + 1];
+        }
+        total += gsum * scale;
+    }
+    total
+}
+
+/// BitNet-style 1.58-bit ternary (`I2_S`) matrix: 4 weights per byte (`0.25 bytes/weight`,
+/// 8x smaller than BF16) with multiply-free add/sub inner loop.
+///
+/// 2-bit encoding per weight: `0b00 = 0`, `0b01 = +1`, `0b10 = -1`.
+#[derive(Debug, Clone)]
+pub struct I2SMatrix {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    /// `[out_dim, in_dim / 4]`
+    pub packed: Vec<u8>,
+    /// One `f32` absmean scale per row (`scale = mean(|W_row|)`).
+    pub row_scales: Vec<f32>,
+}
+
+impl I2SMatrix {
+    /// Quantizes row-major `f32` weights `[out_dim, in_dim]` into ternary `{-1, 0, +1}` (`I2_S`).
+    pub fn from_f32(weights: &[f32], out_dim: usize, in_dim: usize) -> Option<Self> {
+        if !in_dim.is_multiple_of(4) || weights.len() < out_dim * in_dim {
+            return None;
+        }
+        let packed_per_row = in_dim / 4;
+        let mut packed = vec![0u8; out_dim * packed_per_row];
+        let mut row_scales = vec![0.0f32; out_dim];
+
+        for row in 0..out_dim {
+            let w_row = &weights[row * in_dim..(row + 1) * in_dim];
+            let p_row = &mut packed[row * packed_per_row..(row + 1) * packed_per_row];
+            let mean_abs = w_row.iter().map(|v| v.abs()).sum::<f32>() / (in_dim.max(1) as f32);
+            let scale = if mean_abs > 1e-8 { mean_abs } else { 1.0 };
+            row_scales[row] = scale;
+            let thresh = 0.5 * scale;
+
+            for blk in 0..packed_per_row {
+                let mut byte = 0u8;
+                for lane in 0..4 {
+                    let v = w_row[blk * 4 + lane];
+                    let code: u8 = if v > thresh {
+                        1 // +1
+                    } else if v < -thresh {
+                        2 // -1
+                    } else {
+                        0 // 0
+                    };
+                    byte |= code << (lane * 2);
+                }
+                p_row[blk] = byte;
+            }
+        }
+        Some(Self {
+            out_dim,
+            in_dim,
+            packed,
+            row_scales,
+        })
+    }
+
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        let ppr = self.in_dim / 4;
+        let mut out = vec![0.0f32; self.out_dim];
+        for (r, dst) in out.iter_mut().enumerate() {
+            *dst = dot_i2s_row(&self.packed[r * ppr..(r + 1) * ppr], self.row_scales[r], x);
+        }
+        out
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.packed.len() + self.row_scales.len() * std::mem::size_of::<f32>()
+    }
+}
+
+/// Multiply-free ternary dot product (add/sub only, scaled once per row).
+#[inline]
+pub fn dot_i2s_row(packed_row: &[u8], row_scale: f32, x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (blk, &byte) in packed_row.iter().enumerate() {
+        let base = blk * 4;
+        for lane in 0..4 {
+            match (byte >> (lane * 2)) & 0b11 {
+                1 => sum += x[base + lane],
+                2 => sum -= x[base + lane],
+                _ => {}
+            }
+        }
+    }
+    sum * row_scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_i2s_ternary_add_sub_matvec() {
+        // Exact ternary weights {-1, 0, +1} should reconstruct identically
+        let out_dim = 2;
+        let in_dim = 8;
+        let weights = vec![
+            1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, // row 0
+            -1.0, 0.0, 1.0, -1.0, 1.0, 1.0, 0.0, -1.0, // row 1
+        ];
+        let x = vec![0.5, 1.0, 2.0, 0.25, -0.5, 3.0, 1.5, -1.0];
+        let m = I2SMatrix::from_f32(&weights, out_dim, in_dim).expect("i2s");
+        assert!(m.memory_bytes() < weights.len() * 4 / 2);
+        let y = m.matvec(&x);
+        // Row 0 dot = 0.5 - 1.0 + 0 + 0.25 - (-0.5) + 0 + 1.5 + (-1.0) = 0.75 (scaled by mean_abs=0.75)
+        assert!((y[0] - 0.75 * 0.75).abs() < 1e-4);
+        assert!((y[1] - (-0.5 + 2.0 - 0.25 - 0.5 + 3.0 + 1.0) * 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_q4_g64_roundtrip_and_matvec_accuracy() {
+        let out_dim = 4;
+        let in_dim = 128; // 2 groups per row
+        let mut raw_bf16 = Vec::with_capacity(out_dim * in_dim * 2);
+        let mut ref_f32 = Vec::with_capacity(out_dim * in_dim);
+
+        for r in 0..out_dim {
+            for c in 0..in_dim {
+                let val = (((r * 31 + c * 17) % 100) as f32 - 50.0) * 0.02;
+                let bf16 = (val.to_bits() >> 16) as u16;
+                raw_bf16.extend_from_slice(&bf16.to_le_bytes());
+                ref_f32.push(f32::from_bits((bf16 as u32) << 16));
+            }
+        }
+
+        let q4 = Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim).expect("quantize q4");
+        assert!(q4.memory_bytes() < raw_bf16.len() / 3);
+
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let out_q4 = q4.matvec(&x);
+
+        for r in 0..out_dim {
+            let expected: f32 = ref_f32[r * in_dim..(r + 1) * in_dim]
+                .iter()
+                .zip(x.iter())
+                .map(|(w, v)| w * v)
+                .sum();
+            let diff = (out_q4[r] - expected).abs();
+            assert!(
+                diff < 0.25,
+                "row {r}: q4={} expected={expected} diff={diff}",
+                out_q4[r]
+            );
+        }
+    }
+}

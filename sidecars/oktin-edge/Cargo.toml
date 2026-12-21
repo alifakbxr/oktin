@@ -1,0 +1,18 @@
+[package]
+name = "oktin-edge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Commercial IaaS Edge Sidecar Gateway (OpenAI HTTP API, Bearer Auth, Rate Limiting, Token Metering) for Oktin"
+
+[[bin]]
+name = "oktin-edge"
+path = "src/main.rs"
+
+[dependencies]
+oktin-ipc = { path = "../../crates/oktin-ipc" }
+
+[dev-dependencies]
+oktin-daemon = { path = "../../crates/oktin-daemon" }
+oktin-hw = { path = "../../crates/oktin-hw" }
+oktin-loader = { path = "../../crates/oktin-loader" }

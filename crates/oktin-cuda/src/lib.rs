@@ -1,0 +1,760 @@
+use std::fmt;
+use std::process::Command;
+
+pub mod resident;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceMode {
+    Cpu,
+    Gpu,
+    Hybrid,
+}
+
+impl DeviceMode {
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "gpu" | "cuda" => Self::Gpu,
+            "hybrid" | "auto" => Self::Hybrid,
+            _ => Self::Cpu,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CudaDeviceInfo {
+    pub available: bool,
+    pub name: String,
+    pub total_vram_mb: u64,
+    pub free_vram_mb: u64,
+    pub driver_version: String,
+    pub compute_cap: String,
+}
+
+impl CudaDeviceInfo {
+    pub fn detect() -> Self {
+        #[cfg(feature = "cuda")]
+        {
+            if unsafe { ffi::oktin_cuda_device_count() } > 0 {
+                let mut free_b: usize = 0;
+                let mut total_b: usize = 0;
+                let _ = unsafe { ffi::oktin_cuda_mem_info(&mut free_b, &mut total_b) };
+                let smi = query_nvidia_smi();
+                return Self {
+                    available: true,
+                    name: smi
+                        .as_ref()
+                        .map(|s| s.0.clone())
+                        .unwrap_or_else(|| "NVIDIA CUDA GPU".to_string()),
+                    total_vram_mb: (total_b / (1024 * 1024)) as u64,
+                    free_vram_mb: (free_b / (1024 * 1024)) as u64,
+                    driver_version: smi
+                        .as_ref()
+                        .map(|s| s.3.clone())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    compute_cap: "sm_86".to_string(),
+                };
+            }
+        }
+
+        if let Some((name, total_mb, free_mb, driver)) = query_nvidia_smi() {
+            Self {
+                available: true,
+                name,
+                total_vram_mb: total_mb,
+                free_vram_mb: free_mb,
+                driver_version: driver,
+                compute_cap: "sm_86".to_string(),
+            }
+        } else {
+            Self {
+                available: false,
+                name: "None".to_string(),
+                total_vram_mb: 0,
+                free_vram_mb: 0,
+                driver_version: "none".to_string(),
+                compute_cap: "none".to_string(),
+            }
+        }
+    }
+}
+
+fn query_nvidia_smi() -> Option<(String, u64, u64, String)> {
+    let out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.total,memory.free,driver_version",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+    if cols.len() < 4 {
+        return None;
+    }
+    let name = cols[0].to_string();
+    let total_mb = cols[1].parse::<u64>().unwrap_or(0);
+    let free_mb = cols[2].parse::<u64>().unwrap_or(0);
+    let driver = cols[3].to_string();
+    Some((name, total_mb, free_mb, driver))
+}
+
+#[derive(Debug, Clone)]
+pub struct VramBudget {
+    pub total_vram_mb: u64,
+    pub free_vram_mb: u64,
+    pub safety_margin_mb: u64,
+    pub usable_vram_mb: u64,
+}
+
+impl VramBudget {
+    pub fn from_info(info: &CudaDeviceInfo, safety_margin_mb: u64) -> Self {
+        let margin = safety_margin_mb.max(256);
+        let usable = info.free_vram_mb.saturating_sub(margin);
+        Self {
+            total_vram_mb: info.total_vram_mb,
+            free_vram_mb: info.free_vram_mb,
+            safety_margin_mb: margin,
+            usable_vram_mb: usable,
+        }
+    }
+
+    /// Computes how many transformer layers can reside on GPU VRAM vs streamed on CPU RAM.
+    pub fn plan_layer_offload(&self, total_layers: usize, mb_per_layer: u64) -> (usize, usize) {
+        if total_layers == 0 || mb_per_layer == 0 || self.usable_vram_mb == 0 {
+            return (0, total_layers);
+        }
+        let max_gpu = (self.usable_vram_mb / mb_per_layer) as usize;
+        let gpu_layers = max_gpu.min(total_layers);
+        let cpu_layers = total_layers.saturating_sub(gpu_layers);
+        (gpu_layers, cpu_layers)
+    }
+}
+
+#[derive(Debug)]
+pub enum CudaError {
+    NotCompiledWithCuda,
+    DeviceUnavailable,
+    OutOfMemory { requested_mb: u64, usable_mb: u64 },
+    KernelError(i32),
+}
+
+impl fmt::Display for CudaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCompiledWithCuda => {
+                write!(f, "oktin-cuda compiled without --features cuda")
+            }
+            Self::DeviceUnavailable => write!(f, "No CUDA GPU device detected"),
+            Self::OutOfMemory {
+                requested_mb,
+                usable_mb,
+            } => write!(
+                f,
+                "VRAM safety margin exceeded: requested {requested_mb} MB > usable {usable_mb} MB"
+            ),
+            Self::KernelError(code) => write!(f, "CUDA runtime/kernel error code {code}"),
+        }
+    }
+}
+
+impl std::error::Error for CudaError {}
+
+pub trait DeviceBackend {
+    fn name(&self) -> &str;
+    fn rmsnorm_bf16(
+        &self,
+        x: &[f32],
+        weight_bf16: &[u16],
+        hidden: usize,
+        eps: f32,
+    ) -> Result<Vec<f32>, CudaError>;
+    fn gemv_bf16(
+        &self,
+        weight_bf16: &[u16],
+        x: &[f32],
+        batch: usize,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Vec<f32>, CudaError>;
+    fn rope_apply(
+        &self,
+        vec: &mut [f32],
+        num_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        theta: f32,
+    ) -> Result<(), CudaError>;
+    fn swiglu_silu_mul(&self, gate: &[f32], up: &[f32]) -> Result<Vec<f32>, CudaError>;
+    fn argmax_sample(&self, logits: &[f32]) -> Result<u32, CudaError>;
+}
+
+#[cfg(feature = "cuda")]
+mod ffi {
+    use std::ffi::c_void;
+
+    extern "C" {
+        pub fn oktin_cuda_device_count() -> i32;
+        pub fn oktin_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        pub fn oktin_cuda_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
+        pub fn oktin_cuda_free(dev_ptr: *mut c_void) -> i32;
+        pub fn oktin_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        pub fn oktin_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        pub fn oktin_cuda_synchronize() -> i32;
+        pub fn oktin_cuda_reset_device() -> i32;
+
+        pub fn oktin_bf16_rmsnorm(
+            d_x: *const f32,
+            d_weight_bf16: *const c_void,
+            d_out: *mut f32,
+            rows: i32,
+            hidden: i32,
+            eps: f32,
+        ) -> i32;
+
+        pub fn oktin_bf16_gemv_matmul(
+            d_weight_bf16: *const c_void,
+            d_x: *const f32,
+            d_out: *mut f32,
+            batch: i32,
+            out_dim: i32,
+            in_dim: i32,
+        ) -> i32;
+
+        pub fn oktin_rope_apply(
+            d_vec: *mut f32,
+            num_heads: i32,
+            head_dim: i32,
+            pos: i32,
+            theta: f32,
+        ) -> i32;
+
+        pub fn oktin_swiglu_silu_mul(
+            d_gate: *const f32,
+            d_up: *const f32,
+            d_out: *mut f32,
+            n: i32,
+        ) -> i32;
+
+        pub fn oktin_gqa_attention_kv(
+            d_q: *const f32,
+            d_k_cache: *const f32,
+            d_v_cache: *const f32,
+            d_out: *mut f32,
+            num_heads: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            seq_len: i32,
+            scale: f32,
+        ) -> i32;
+
+        pub fn oktin_argmax_sample(d_logits: *const f32, n: i32, d_out_idx: *mut u32) -> i32;
+    }
+}
+
+pub struct CudaDevice {
+    pub info: CudaDeviceInfo,
+    pub budget: VramBudget,
+}
+
+impl CudaDevice {
+    pub fn new(safety_margin_mb: u64) -> Result<Self, CudaError> {
+        let info = CudaDeviceInfo::detect();
+        if !info.available {
+            return Err(CudaError::DeviceUnavailable);
+        }
+        let budget = VramBudget::from_info(&info, safety_margin_mb);
+        Ok(Self { info, budget })
+    }
+
+    pub fn release_device(&self) {
+        #[cfg(feature = "cuda")]
+        unsafe {
+            let _ = ffi::oktin_cuda_reset_device();
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attention_kv(
+        &self,
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        scale: f32,
+    ) -> Result<Vec<f32>, CudaError> {
+        use std::ffi::c_void;
+        let out_len = num_heads * head_dim;
+        let mut d_q: *mut c_void = std::ptr::null_mut();
+        let mut d_k: *mut c_void = std::ptr::null_mut();
+        let mut d_v: *mut c_void = std::ptr::null_mut();
+        let mut d_out: *mut c_void = std::ptr::null_mut();
+
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            chk(ffi::oktin_cuda_malloc(&mut d_q, std::mem::size_of_val(q)))?;
+            chk(ffi::oktin_cuda_malloc(
+                &mut d_k,
+                std::mem::size_of_val(k_cache),
+            ))?;
+            chk(ffi::oktin_cuda_malloc(
+                &mut d_v,
+                std::mem::size_of_val(v_cache),
+            ))?;
+            chk(ffi::oktin_cuda_malloc(&mut d_out, out_len * 4))?;
+
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_q,
+                q.as_ptr() as *const c_void,
+                std::mem::size_of_val(q),
+            ))?;
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_k,
+                k_cache.as_ptr() as *const c_void,
+                std::mem::size_of_val(k_cache),
+            ))?;
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_v,
+                v_cache.as_ptr() as *const c_void,
+                std::mem::size_of_val(v_cache),
+            ))?;
+
+            chk(ffi::oktin_gqa_attention_kv(
+                d_q as *const f32,
+                d_k as *const f32,
+                d_v as *const f32,
+                d_out as *mut f32,
+                num_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                seq_len as i32,
+                scale,
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+
+            let mut out = vec![0.0f32; out_len];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out,
+                out_len * 4,
+            ))?;
+
+            let _ = ffi::oktin_cuda_free(d_q);
+            let _ = ffi::oktin_cuda_free(d_k);
+            let _ = ffi::oktin_cuda_free(d_v);
+            let _ = ffi::oktin_cuda_free(d_out);
+            Ok(out)
+        }
+    }
+}
+
+impl DeviceBackend for CudaDevice {
+    fn name(&self) -> &str {
+        &self.info.name
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn rmsnorm_bf16(
+        &self,
+        _x: &[f32],
+        _w: &[u16],
+        _h: usize,
+        _eps: f32,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn rmsnorm_bf16(
+        &self,
+        x: &[f32],
+        weight_bf16: &[u16],
+        hidden: usize,
+        eps: f32,
+    ) -> Result<Vec<f32>, CudaError> {
+        use std::ffi::c_void;
+        let rows = x.len() / hidden.max(1);
+        let mut d_x: *mut c_void = std::ptr::null_mut();
+        let mut d_w: *mut c_void = std::ptr::null_mut();
+        let mut d_out: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            chk(ffi::oktin_cuda_malloc(&mut d_x, std::mem::size_of_val(x)))?;
+            chk(ffi::oktin_cuda_malloc(
+                &mut d_w,
+                std::mem::size_of_val(weight_bf16),
+            ))?;
+            chk(ffi::oktin_cuda_malloc(&mut d_out, std::mem::size_of_val(x)))?;
+
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_x,
+                x.as_ptr() as *const c_void,
+                std::mem::size_of_val(x),
+            ))?;
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_w,
+                weight_bf16.as_ptr() as *const c_void,
+                std::mem::size_of_val(weight_bf16),
+            ))?;
+
+            chk(ffi::oktin_bf16_rmsnorm(
+                d_x as *const f32,
+                d_w,
+                d_out as *mut f32,
+                rows as i32,
+                hidden as i32,
+                eps,
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+
+            let mut out = vec![0.0f32; x.len()];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out,
+                std::mem::size_of_val(x),
+            ))?;
+
+            let _ = ffi::oktin_cuda_free(d_x);
+            let _ = ffi::oktin_cuda_free(d_w);
+            let _ = ffi::oktin_cuda_free(d_out);
+            Ok(out)
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn gemv_bf16(
+        &self,
+        _w: &[u16],
+        _x: &[f32],
+        _b: usize,
+        _o: usize,
+        _i: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gemv_bf16(
+        &self,
+        weight_bf16: &[u16],
+        x: &[f32],
+        batch: usize,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Vec<f32>, CudaError> {
+        use std::ffi::c_void;
+        let mut d_w: *mut c_void = std::ptr::null_mut();
+        let mut d_x: *mut c_void = std::ptr::null_mut();
+        let mut d_out: *mut c_void = std::ptr::null_mut();
+        let out_len = batch * out_dim;
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            chk(ffi::oktin_cuda_malloc(
+                &mut d_w,
+                std::mem::size_of_val(weight_bf16),
+            ))?;
+            chk(ffi::oktin_cuda_malloc(&mut d_x, std::mem::size_of_val(x)))?;
+            chk(ffi::oktin_cuda_malloc(&mut d_out, out_len * 4))?;
+
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_w,
+                weight_bf16.as_ptr() as *const c_void,
+                std::mem::size_of_val(weight_bf16),
+            ))?;
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_x,
+                x.as_ptr() as *const c_void,
+                std::mem::size_of_val(x),
+            ))?;
+
+            chk(ffi::oktin_bf16_gemv_matmul(
+                d_w,
+                d_x as *const f32,
+                d_out as *mut f32,
+                batch as i32,
+                out_dim as i32,
+                in_dim as i32,
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+
+            let mut out = vec![0.0f32; out_len];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out,
+                out_len * 4,
+            ))?;
+
+            let _ = ffi::oktin_cuda_free(d_w);
+            let _ = ffi::oktin_cuda_free(d_x);
+            let _ = ffi::oktin_cuda_free(d_out);
+            Ok(out)
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn rope_apply(
+        &self,
+        _v: &mut [f32],
+        _nh: usize,
+        _hd: usize,
+        _pos: usize,
+        _theta: f32,
+    ) -> Result<(), CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn rope_apply(
+        &self,
+        vec: &mut [f32],
+        num_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        theta: f32,
+    ) -> Result<(), CudaError> {
+        use std::ffi::c_void;
+        let mut d_vec: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            chk(ffi::oktin_cuda_malloc(
+                &mut d_vec,
+                std::mem::size_of_val(vec),
+            ))?;
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_vec,
+                vec.as_ptr() as *const c_void,
+                std::mem::size_of_val(vec),
+            ))?;
+            chk(ffi::oktin_rope_apply(
+                d_vec as *mut f32,
+                num_heads as i32,
+                head_dim as i32,
+                pos as i32,
+                theta,
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                vec.as_mut_ptr() as *mut c_void,
+                d_vec,
+                std::mem::size_of_val(vec),
+            ))?;
+            let _ = ffi::oktin_cuda_free(d_vec);
+            Ok(())
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn swiglu_silu_mul(&self, _g: &[f32], _u: &[f32]) -> Result<Vec<f32>, CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn swiglu_silu_mul(&self, gate: &[f32], up: &[f32]) -> Result<Vec<f32>, CudaError> {
+        use std::ffi::c_void;
+        let n = gate.len().min(up.len());
+        let mut d_g: *mut c_void = std::ptr::null_mut();
+        let mut d_u: *mut c_void = std::ptr::null_mut();
+        let mut d_out: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            chk(ffi::oktin_cuda_malloc(&mut d_g, n * 4))?;
+            chk(ffi::oktin_cuda_malloc(&mut d_u, n * 4))?;
+            chk(ffi::oktin_cuda_malloc(&mut d_out, n * 4))?;
+
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_g,
+                gate.as_ptr() as *const c_void,
+                n * 4,
+            ))?;
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_u,
+                up.as_ptr() as *const c_void,
+                n * 4,
+            ))?;
+            chk(ffi::oktin_swiglu_silu_mul(
+                d_g as *const f32,
+                d_u as *const f32,
+                d_out as *mut f32,
+                n as i32,
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+
+            let mut out = vec![0.0f32; n];
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                out.as_mut_ptr() as *mut c_void,
+                d_out,
+                n * 4,
+            ))?;
+
+            let _ = ffi::oktin_cuda_free(d_g);
+            let _ = ffi::oktin_cuda_free(d_u);
+            let _ = ffi::oktin_cuda_free(d_out);
+            Ok(out)
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn argmax_sample(&self, _logits: &[f32]) -> Result<u32, CudaError> {
+        Err(CudaError::NotCompiledWithCuda)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn argmax_sample(&self, logits: &[f32]) -> Result<u32, CudaError> {
+        use std::ffi::c_void;
+        let mut d_logits: *mut c_void = std::ptr::null_mut();
+        let mut d_idx: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let chk = |rc: i32| {
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(CudaError::KernelError(rc))
+                }
+            };
+            chk(ffi::oktin_cuda_malloc(
+                &mut d_logits,
+                std::mem::size_of_val(logits),
+            ))?;
+            chk(ffi::oktin_cuda_malloc(&mut d_idx, 4))?;
+            chk(ffi::oktin_cuda_memcpy_h2d(
+                d_logits,
+                logits.as_ptr() as *const c_void,
+                std::mem::size_of_val(logits),
+            ))?;
+            chk(ffi::oktin_argmax_sample(
+                d_logits as *const f32,
+                logits.len() as i32,
+                d_idx as *mut u32,
+            ))?;
+            chk(ffi::oktin_cuda_synchronize())?;
+            let mut idx: u32 = 0;
+            chk(ffi::oktin_cuda_memcpy_d2h(
+                &mut idx as *mut u32 as *mut c_void,
+                d_idx,
+                4,
+            ))?;
+            let _ = ffi::oktin_cuda_free(d_logits);
+            let _ = ffi::oktin_cuda_free(d_idx);
+            Ok(idx)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vram_budget_and_hybrid_offload_planning() {
+        let info = CudaDeviceInfo {
+            available: true,
+            name: "NVIDIA GeForce RTX 3050 Laptop GPU".to_string(),
+            total_vram_mb: 4096,
+            free_vram_mb: 3769,
+            driver_version: "595.104.02".to_string(),
+            compute_cap: "sm_86".to_string(),
+        };
+        let budget = VramBudget::from_info(&info, 512);
+        assert_eq!(budget.usable_vram_mb, 3257);
+
+        // 28 layers * 105 MB/layer = 2940 MB -> fits all 28 layers in GPU
+        let (gpu_1_5b, cpu_1_5b) = budget.plan_layer_offload(28, 105);
+        assert_eq!(gpu_1_5b, 28);
+        assert_eq!(cpu_1_5b, 0);
+
+        // 32 layers * 180 MB/layer = 5760 MB -> Hybrid split (18 GPU, 14 CPU)
+        let (gpu_hybrid, cpu_hybrid) = budget.plan_layer_offload(32, 180);
+        assert_eq!(gpu_hybrid, 18);
+        assert_eq!(cpu_hybrid, 14);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_cuda_kernels_parity_against_cpu_reference() {
+        let dev = CudaDevice::new(256).expect("CUDA GPU required for --features cuda test");
+
+        // 1. argmax_sample
+        let logits = vec![0.1, -0.5, 4.2, 1.8, 3.9];
+        assert_eq!(dev.argmax_sample(&logits).unwrap(), 2);
+
+        // 2. swiglu_silu_mul
+        let gate = vec![0.0, 1.0, -1.0, 2.0];
+        let up = vec![2.0, 3.0, 4.0, 0.5];
+        let sw_gpu = dev.swiglu_silu_mul(&gate, &up).unwrap();
+        for (i, (&g, &u)) in gate.iter().zip(up.iter()).enumerate() {
+            let expected = (g / (1.0 + (-g).exp())) * u;
+            assert!((sw_gpu[i] - expected).abs() < 1e-5);
+        }
+
+        // 3. bf16_gemv_matmul
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let w_bf16 = vec![
+            f32_to_bf16(1.0),
+            f32_to_bf16(2.0),
+            f32_to_bf16(3.0),
+            f32_to_bf16(4.0),
+            f32_to_bf16(-1.0),
+            f32_to_bf16(0.5),
+            f32_to_bf16(2.0),
+            f32_to_bf16(1.0),
+        ];
+        let x = vec![2.0, 1.0, 0.5, 0.25];
+        let gemv_gpu = dev.gemv_bf16(&w_bf16, &x, 1, 2, 4).unwrap();
+        assert!((gemv_gpu[0] - 6.5).abs() < 1e-3);
+        assert!((gemv_gpu[1] - (-0.25)).abs() < 1e-3);
+
+        // 4. bf16_rmsnorm
+        let norm_w = vec![f32_to_bf16(1.0); 4];
+        let norm_gpu = dev.rmsnorm_bf16(&x, &norm_w, 4, 1e-5).unwrap();
+        let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / 4.0;
+        let inv_rms = 1.0 / (mean_sq + 1e-5).sqrt();
+        for i in 0..4 {
+            assert!((norm_gpu[i] - x[i] * inv_rms).abs() < 1e-3);
+        }
+    }
+}

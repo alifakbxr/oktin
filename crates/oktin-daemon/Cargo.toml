@@ -1,0 +1,24 @@
+[package]
+name = "oktin-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-binary CLI and warm UDS daemon for Oktin"
+
+[[bin]]
+name = "oktin"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["oktin-cuda/cuda"]
+
+[dependencies]
+oktin-core = { path = "../oktin-core" }
+oktin-ctx = { path = "../oktin-ctx" }
+oktin-cuda = { path = "../oktin-cuda" }
+oktin-hw = { path = "../oktin-hw" }
+oktin-ipc = { path = "../oktin-ipc" }
+oktin-kv = { path = "../oktin-kv" }
+oktin-loader = { path = "../oktin-loader" }
+oktin-tui = { path = "../oktin-tui" }
