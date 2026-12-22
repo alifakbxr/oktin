@@ -167,6 +167,25 @@ fn cmd_doctor() {
     } else {
         println!("[i] ROCm Preflight     : Not detected (install rocminfo for AMD probe)");
     }
+    let cuda_arg = if gpu.available {
+        Some((gpu.name.clone(), gpu.compute_cap.clone()))
+    } else {
+        None
+    };
+    let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(
+        oktin_hw::governor::GovernorMode::Auto,
+        cuda_arg,
+    );
+    let exec_plan = dev_profile.build_execution_plan(None);
+    println!(
+        "[✓] Storage / Page     : {} (page {} B, sector {} B, I/O {:?}, chunk {} KB, KV {})",
+        dev_profile.storage_class.as_str(),
+        dev_profile.page_size,
+        dev_profile.fs_sector_size,
+        exec_plan.io_strategy,
+        exec_plan.io_chunk_bytes / 1024,
+        exec_plan.kv_compressor
+    );
     if models.is_empty() {
         println!(
             "[WARN] Installed Models: 0 models found in ~/.local/share/oktin/models/\n       Fix: oktin pull Qwen/Qwen2.5-3B-Instruct"
@@ -177,6 +196,13 @@ fn cmd_doctor() {
             models.len()
         );
     }
+    println!(
+        "[i] Compiled Backends  : cpu=true cuda={} rocm={} metal={} vulkan={}",
+        cfg!(feature = "cuda"),
+        oktin_rocm::is_compiled(),
+        oktin_metal::is_compiled(),
+        oktin_vulkan::is_compiled()
+    );
     if daemon_online {
         println!("[✓] Daemon UDS Socket  : {} (online)", sock.display());
     } else {
@@ -196,7 +222,35 @@ fn cmd_up(args: &[String]) {
         .map(|s| DeviceMode::parse(&s))
         .unwrap_or(DeviceMode::Cpu);
     let quant_mode = parse_flag_value(args, "--quant").unwrap_or_else(|| "bf16".to_string());
-    let use_q4 = quant_mode.eq_ignore_ascii_case("q4");
+    let mut quant_policy = match oktin_core::cpu_engine::CpuQuantPolicy::parse(&quant_mode) {
+        Some(p) => p,
+        None => {
+            eprintln!(
+                "Error: Unsupported --quant value '{quant_mode}'. Valid options: bf16, auto, q8, q6, q5, q4, q4_i64, q3, q2."
+            );
+            process::exit(1);
+        }
+    };
+    let use_q4 = !matches!(quant_policy, oktin_core::cpu_engine::CpuQuantPolicy::Bf16);
+    #[cfg(feature = "cuda")]
+    if device_mode != DeviceMode::Cpu {
+        match quant_policy {
+            oktin_core::cpu_engine::CpuQuantPolicy::Fixed(t)
+                if t != oktin_core::quant_ladder::QuantTier::Q4G64 =>
+            {
+                eprintln!(
+                    "Note: CUDA backend executes Q4_G64/BF16 natively; requested {} will use Q4_G64 on GPU. Pass --device cpu for full Q2_I64–Q8_G64 ladder execution.",
+                    t.as_str()
+                );
+            }
+            oktin_core::cpu_engine::CpuQuantPolicy::Auto(_) => {
+                eprintln!(
+                    "Note: CUDA backend executes Q4_G64/BF16 natively; '--quant auto' mixed-precision protection applies on CPU only (--device cpu)."
+                );
+            }
+            _ => {}
+        }
+    }
     let parallel_slots: usize = parse_flag_value(args, "--parallel")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1)
@@ -285,16 +339,55 @@ fn cmd_up(args: &[String]) {
     state.set_governor_mode(governor_mode);
     state.start_governor_monitor();
     println!("Elastic Governor   : {governor_mode} (background monitor active)");
-    println!("Parallel Slots     : {parallel_slots} (configured; single-active-slot in v0.1)");
+    println!("Parallel Slots     : {parallel_slots} (BatchScheduler RAII active)");
+    let _ = state.batch_scheduler.stats();
 
     if device_mode == DeviceMode::Cpu && use_q4 {
         if let Some(ref loader) = state.model {
-            println!("Quantizing model weights to CPU Q4_G64 (max_seq=2048)...");
-            match oktin_core::CpuResidentEngine::load(loader.as_ref(), 2048, true) {
+            if matches!(
+                quant_policy,
+                oktin_core::cpu_engine::CpuQuantPolicy::Auto(_)
+            ) {
+                let total_params: u64 = loader
+                    .tensor_entries()
+                    .iter()
+                    .map(|e| {
+                        e.shape
+                            .iter()
+                            .copied()
+                            .fold(1u64, |a, b| a.saturating_mul(b as u64))
+                    })
+                    .sum();
+                let dev_profile =
+                    oktin_hw::profile::OktinDeviceProfile::detect(governor_mode, None);
+                let hot_ram_mb = state.profile.budget.hot_ram_budget_mb;
+                let fit =
+                    oktin_core::quant_ladder::plan_exact_fit_bpw(total_params, hot_ram_mb, 256);
+                let chosen = fit
+                    .bulk_tier
+                    .max(oktin_core::quant_ladder::QuantTier::Q4G64);
+                quant_policy = oktin_core::cpu_engine::CpuQuantPolicy::Auto(chosen);
+                println!(
+                    "Exact-Fit Profile  : {} ({:.2} bpw eff, ~{} MB est / {} MB hot RAM, page={}B, storage={:?})",
+                    chosen.as_str(),
+                    fit.effective_bpw,
+                    fit.estimated_weight_mb,
+                    hot_ram_mb,
+                    dev_profile.page_size,
+                    dev_profile.storage_class
+                );
+            }
+            let label = quant_policy.label();
+            println!("Quantizing model weights to CPU {label} (max_seq=2048)...");
+            match oktin_core::CpuResidentEngine::load_with_policy(
+                loader.as_ref(),
+                2048,
+                quant_policy,
+            ) {
                 Ok(ce) => {
                     let mb = ce.memory_bytes() / (1024 * 1024);
                     println!(
-                        "CPU Q4_G64 engine ready: {mb} MiB RAM ({} threads, {} layers)",
+                        "CPU {label} engine ready: {mb} MiB RAM ({} threads, {} layers)",
                         oktin_core::cpu_engine::cpu_threads(),
                         ce.layers.len()
                     );
@@ -302,7 +395,7 @@ fn cmd_up(args: &[String]) {
                 }
                 Err(err) => {
                     eprintln!(
-                        "Warning: CPU Q4_G64 load failed ({err}); falling back to BF16 mmap."
+                        "Warning: CPU {label} load failed ({err}); falling back to BF16 mmap."
                     );
                 }
             }
@@ -765,6 +858,7 @@ fn cmd_run(args: &[String]) {
             existing_client = Some(c);
         } else {
             drop(c);
+            #[cfg(unix)]
             let _ = Command::new("pkill").args(["-f", "oktin up"]).status();
             let _ = fs::remove_file(&socket_path);
             thread::sleep(Duration::from_millis(150));
@@ -801,10 +895,11 @@ fn cmd_run(args: &[String]) {
             1024
         };
 
-        // Single-line runtime status banner.
+        // Explicit single-line startup receipt (no silent context/device defaults).
         if effective_device == "gpu" || effective_device == "hybrid" {
             eprintln!(
-                "[oktin] {model} · {} ({}) · {} · ctx {ctx_len} · {} MB free VRAM",
+                "[oktin v{}] {model} | {} ({}) | {} | ctx={ctx_len} | {} MB free VRAM",
+                env!("CARGO_PKG_VERSION"),
                 gpu_info.name,
                 effective_device.to_uppercase(),
                 chosen_quant.to_uppercase(),
@@ -812,7 +907,8 @@ fn cmd_run(args: &[String]) {
             );
         } else {
             eprintln!(
-                "[oktin] {model} · CPU · {} · ctx {ctx_len}",
+                "[oktin v{}] {model} | CPU | {} | ctx={ctx_len}",
+                env!("CARGO_PKG_VERSION"),
                 chosen_quant.to_uppercase()
             );
         }
@@ -1398,6 +1494,7 @@ fn cmd_calibrate(args: &[String]) {
 }
 
 fn cmd_tune(args: &[String]) {
+    let as_json = args.iter().any(|a| a == "--json");
     let mode = parse_flag_value(args, "--mode")
         .as_deref()
         .and_then(oktin_hw::governor::GovernorMode::parse)
@@ -1426,13 +1523,81 @@ fn cmd_tune(args: &[String]) {
     } else {
         oktin_core::quant_ladder::QuantTier::Q4G64
     };
+    let cuda_arg = if gpu.available {
+        Some((gpu.name.clone(), gpu.compute_cap.clone()))
+    } else {
+        None
+    };
+    let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(mode, cuda_arg);
+    let exec_plan = dev_profile.build_execution_plan(None);
+    // Resolve real parameter count from the requested (or default installed) SafeTensors checkpoint.
+    let explicit_model_path = model_arg.and_then(resolve_model_file);
+    let (model_params, resolved_model_name, params_source) =
+        match load_optional_model_auto(explicit_model_path.as_deref()) {
+            Ok((Some(loader), _, name)) => {
+                let count: u64 = loader
+                    .tensor_entries()
+                    .iter()
+                    .map(|e| e.shape.iter().copied().map(|d| d as u64).product::<u64>())
+                    .sum();
+                (count.max(1), name, "safetensors")
+            }
+            _ => (
+                3_090_000_000u64,
+                model_arg.unwrap_or("default-3b-estimate").to_string(),
+                "estimate",
+            ),
+        };
+    let exact_fit = if gpu.available {
+        let vram = VramBudget::from_info_with_rounding(&gpu, 512);
+        oktin_core::quant_ladder::plan_exact_fit_bpw(model_params, vram.usable_vram_mb, 128)
+    } else {
+        oktin_core::quant_ladder::plan_exact_fit_bpw(
+            model_params,
+            profile.budget.hot_ram_budget_mb,
+            128,
+        )
+    };
+    if as_json {
+        let model_esc = oktin_ipc::escape_json(&resolved_model_name);
+        let target = if gpu.available { "gpu" } else { "cpu" };
+        println!(
+            "{{\"model\":\"{model_esc}\",\"total_params\":{model_params},\"params_source\":\"{params_source}\",\"governor_mode\":\"{}\",\"bulk_tier\":\"{}\",\"bpw\":{:.2},\"exact_fit_tier\":\"{}\",\"effective_bpw\":{:.2},\"estimated_weight_mb\":{},\"fits_budget\":{},\"kv_quant\":\"{}\",\"kv_compressor\":\"{}\",\"prefill_chunk\":{},\"yield_ms\":{},\"page_size\":{},\"sector_size\":{},\"storage_class\":\"{}\",\"device_target\":\"{target}\"}}",
+            plan.mode,
+            bulk_tier,
+            bulk_tier.bits_per_weight(),
+            exact_fit.bulk_tier,
+            exact_fit.effective_bpw,
+            exact_fit.estimated_weight_mb,
+            exact_fit.fits_budget,
+            plan.recommended_kv_quant,
+            exec_plan.kv_compressor,
+            plan.prefill_chunk,
+            plan.yield_ms,
+            dev_profile.page_size,
+            dev_profile.fs_sector_size,
+            dev_profile.storage_class.as_str()
+        );
+        return;
+    }
     println!("=== Oktin Tune Recommendation ===");
-    println!("Model              : {}", model_arg.unwrap_or("<auto>"));
+    println!(
+        "Model              : {} ({:.2}B params, {params_source})",
+        resolved_model_name,
+        model_params as f64 / 1e9
+    );
     println!("Governor Mode      : {}", plan.mode);
     println!(
         "Recommended Bulk   : {} ({:.2} bpw)",
         bulk_tier,
         bulk_tier.bits_per_weight()
+    );
+    println!(
+        "Exact-Fit Plan     : {} ({:.2} bpw eff, ~{} MB, fits={})",
+        exact_fit.bulk_tier,
+        exact_fit.effective_bpw,
+        exact_fit.estimated_weight_mb,
+        exact_fit.fits_budget
     );
     println!(
         "Protected Tensors  : embed/lm_head -> {}, first/last 2 layers & v/o -> {}",
@@ -1458,20 +1623,76 @@ fn cmd_tune(args: &[String]) {
     }
 }
 
-fn cmd_eval_kl() {
+fn cmd_eval_kl(args: &[String]) {
     use oktin_core::quant_ladder::{
-        dequantize_block, eval_kl_divergence, quantize_block, QuantTier, LADDER_GROUP_SIZE,
+        dequantize_block, eval_weight_fidelity, quantize_block, QuantTier, WeightFidelityReport,
+        LADDER_GROUP_SIZE,
     };
-    let mut ref_row = [0.0f32; LADDER_GROUP_SIZE];
-    for (i, slot) in ref_row.iter_mut().enumerate() {
-        *slot = ((i as f32) / 31.5 - 1.0) * 1.25;
+    let as_json = args.iter().any(|a| a == "--json");
+    let use_quarot = args.iter().any(|a| a == "--quarot");
+    let model_arg = parse_flag_value(args, "--model");
+
+    // Sample up to 64 real 64-element blocks from BF16 linear layers when --model is supplied;
+    // otherwise fall back to a clearly labeled synthetic F32 ramp sanity-check.
+    let mut ref_blocks: Vec<[f32; LADDER_GROUP_SIZE]> = Vec::new();
+    let mut mode_label = "synthetic_f32_ramp".to_string();
+    let mut model_label = "synthetic".to_string();
+
+    if let Some(ref m) = model_arg {
+        let mpath = resolve_model_file(m);
+        match load_optional_model_auto(mpath.as_deref()) {
+            Ok((Some(loader), _, name)) => {
+                model_label = name;
+                mode_label = "real_safetensors_bf16_blocks".to_string();
+                let entries = loader.tensor_entries().to_vec();
+                'outer: for e in entries
+                    .iter()
+                    .filter(|e| e.shape.len() == 2 && e.name.contains("layers."))
+                {
+                    if let Ok(bytes) = loader.weights_slice(&e.name) {
+                        let block_bytes = LADDER_GROUP_SIZE * 2;
+                        let total_blocks = bytes.len() / block_bytes;
+                        let step = (total_blocks / 4).max(1);
+                        let mut b_idx = 0usize;
+                        while b_idx < total_blocks && ref_blocks.len() < 64 {
+                            let start = b_idx * block_bytes;
+                            let mut blk = [0.0f32; LADDER_GROUP_SIZE];
+                            for (i, slot) in blk.iter_mut().enumerate() {
+                                let b0 = bytes[start + i * 2];
+                                let b1 = bytes[start + i * 2 + 1];
+                                *slot = f32::from_bits((u16::from_le_bytes([b0, b1]) as u32) << 16);
+                            }
+                            ref_blocks.push(blk);
+                            b_idx += step;
+                        }
+                        let _ = loader.advise_tensor(&e.name, oktin_loader::AdviceHint::DontNeed);
+                    }
+                    if ref_blocks.len() >= 64 {
+                        break 'outer;
+                    }
+                }
+            }
+            Ok((None, _, _)) => {
+                eprintln!("Error: Model '{m}' not found.");
+                process::exit(1);
+            }
+            Err(err) => {
+                eprintln!("Error loading '{m}': {err}");
+                process::exit(1);
+            }
+        }
     }
-    println!("=== Oktin Quant Ladder Fidelity Self-Eval (G=64, synthetic F32 ramp) ===");
-    println!(
-        "{:<8} {:>8} {:>8} {:>10} {:>10} {:>10}",
-        "Tier", "Bytes", "bpw", "RMSE", "mean_kld", "ppl_ratio"
-    );
-    for tier in [
+
+    if ref_blocks.is_empty() {
+        let mut ref_row = [0.0f32; LADDER_GROUP_SIZE];
+        for (i, slot) in ref_row.iter_mut().enumerate() {
+            *slot = ((i as f32) / 31.5 - 1.0) * 1.25;
+        }
+        ref_blocks.push(ref_row);
+        mode_label = "synthetic_f32_ramp".to_string();
+    }
+
+    let tiers = [
         QuantTier::Q8G64,
         QuantTier::Q6G64,
         QuantTier::Q5G64,
@@ -1479,29 +1700,80 @@ fn cmd_eval_kl() {
         QuantTier::Q4I64,
         QuantTier::Q3I64,
         QuantTier::Q2I64,
-    ] {
-        let blk = quantize_block(tier, &ref_row);
-        let rec = dequantize_block(tier, &blk).unwrap_or([0.0; LADDER_GROUP_SIZE]);
-        let mse = ref_row
-            .iter()
-            .zip(rec.iter())
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f32>()
-            / LADDER_GROUP_SIZE as f32;
-        let kl = eval_kl_divergence(&[&ref_row], &[&rec]);
+    ];
+    let eval_tier = |tier: QuantTier| -> WeightFidelityReport {
+        let mut rotated_refs: Vec<[f32; LADDER_GROUP_SIZE]> = Vec::with_capacity(ref_blocks.len());
+        let mut rec_blocks: Vec<[f32; LADDER_GROUP_SIZE]> = Vec::with_capacity(ref_blocks.len());
+        for (bi, ref_row) in ref_blocks.iter().enumerate() {
+            let src_row = if use_quarot {
+                let r = oktin_core::hadamard_quant::rotate_weight_row_quarot(
+                    ref_row,
+                    LADDER_GROUP_SIZE,
+                    0x517c_c1b7_2722_0a95 ^ (bi as u64),
+                );
+                let mut arr = [0.0f32; LADDER_GROUP_SIZE];
+                arr.copy_from_slice(&r[..LADDER_GROUP_SIZE]);
+                arr
+            } else {
+                *ref_row
+            };
+            let blk = quantize_block(tier, &src_row);
+            let rec = dequantize_block(tier, &blk).unwrap_or([0.0; LADDER_GROUP_SIZE]);
+            rotated_refs.push(src_row);
+            rec_blocks.push(rec);
+        }
+        eval_weight_fidelity(&rotated_refs, &rec_blocks)
+    };
+
+    if as_json {
+        let mut rows = Vec::with_capacity(tiers.len());
+        for tier in tiers {
+            let r = eval_tier(tier);
+            rows.push(format!(
+                "{{\"tier\":\"{}\",\"bytes\":{},\"bpw\":{:.2},\"rmse\":{:.5},\"sqnr_db\":{:.2},\"cosine_sim\":{:.6},\"max_abs_err\":{:.5}}}",
+                tier.as_str(),
+                tier.block_bytes(),
+                tier.bits_per_weight(),
+                r.rmse,
+                r.sqnr_db,
+                r.cosine_sim,
+                r.max_abs_err
+            ));
+        }
         println!(
-            "{:<8} {:>8} {:>8.2} {:>10.5} {:>10.6} {:>10.5}",
+            "{{\"mode\":\"{mode_label}\",\"metric_kind\":\"weight_reconstruction\",\"model\":\"{}\",\"blocks_sampled\":{},\"group_size\":{LADDER_GROUP_SIZE},\"results\":[{}]}}",
+            oktin_ipc::escape_json(&model_label),
+            ref_blocks.len(),
+            rows.join(",")
+        );
+        return;
+    }
+    println!(
+        "=== Oktin Quant Ladder Weight Fidelity Eval (G=64, {mode_label}, model={model_label}, blocks={}) ===",
+        ref_blocks.len()
+    );
+    println!(
+        "{:<8} {:>8} {:>8} {:>10} {:>10} {:>10} {:>11}",
+        "Tier", "Bytes", "bpw", "RMSE", "SQNR (dB)", "Cosine", "MaxAbsErr"
+    );
+    for tier in tiers {
+        let r = eval_tier(tier);
+        println!(
+            "{:<8} {:>8} {:>8.2} {:>10.5} {:>10.2} {:>10.6} {:>11.5}",
             tier.as_str(),
             tier.block_bytes(),
             tier.bits_per_weight(),
-            mse.sqrt(),
-            kl.mean_kld,
-            kl.ppl_ratio
+            r.rmse,
+            r.sqnr_db,
+            r.cosine_sim,
+            r.max_abs_err
         );
     }
-    println!(
-        "Note: Synthetic ramp sanity-check only; Q2_I64 requires imatrix calibration on real model weights."
-    );
+    if mode_label == "synthetic_f32_ramp" {
+        println!(
+            "Note: Pass --model <name|path> to evaluate real SafeTensors weights; Q2_I64 requires imatrix calibration."
+        );
+    }
 }
 
 fn cmd_launch(args: &[String]) {
@@ -1570,7 +1842,7 @@ fn main() {
         "trim" => cmd_trim(&args[1..]),
         "mode" => cmd_mode(&args[1..]),
         "tune" => cmd_tune(&args[1..]),
-        "eval-kl" => cmd_eval_kl(),
+        "eval-kl" => cmd_eval_kl(&args[1..]),
         "launch" => cmd_launch(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
         "pull" => cmd_pull(&args[1..]),
