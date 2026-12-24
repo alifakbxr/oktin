@@ -6,7 +6,7 @@ use oktin_daemon::{
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{default_socket_path, extract_json_string, IpcClient, IpcServer, Method, Request};
 use oktin_loader::open_model_auto;
-use oktin_tui::{clean_debug_tags, run_interactive_tui, TuiApp};
+use oktin_protocol::clean_debug_tags;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -39,12 +39,163 @@ fn print_usage() {
            doctor        Check CPU SIMD, RAM, GPU VRAM, and socket health\n\
            profile       Show hardware profile and memory budgets\n\
            status        Check daemon ping and loaded models\n\
-           chat          Send a single prompt to the running daemon\n\
+           runs          Show recent stateless run telemetry (runs.jsonl)\n\
            help          Help about any command\n\n\
          Flags:\n\
-           -v, --version Show version for oktin",
+           -v, --version Show version for oktin\n\
+           -h, --help    Show help (use 'oktin <command> --help' for command details)",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn print_command_help(cmd: &str) -> bool {
+    let text = match cmd {
+        "serve" | "up" => {
+            "Start the oktin headless inference daemon.\n\n\
+             Usage:\n  oktin serve [flags]\n  oktin up [flags]\n\n\
+             Flags:\n\
+               --model <path>         Model file or directory (.safetensors / .oktin)\n\
+               --device <mode>        Device mode: auto | cpu | gpu | hybrid (default: cpu)\n\
+               --quant <tier>         Quantization: bf16 | auto | q8 | q6 | q5 | q4 | q4_i64 | q3 | q2\n\
+               --kv-quant <mode>      KV cache mode: bf16 | q8 | k8v4 | turbo\n\
+               --gpu-layers <n>       Number of transformer layers offloaded to GPU (hybrid)\n\
+               --parallel <n>         Max parallel batch slots (1-16, default: 1)\n\
+               --mode <governor>      Governor mode: auto | shared | dedicated\n\
+               --draft-model <path>   Optional draft model for speculative decoding\n\
+               --speculative-k <n>    Draft lookahead token count\n\
+               --socket <path>        Override Unix domain socket / IPC endpoint\n\
+               --no-cache             Disable .oktin Q4 mmap cache\n\
+               --verify-cache         Verify full payload FNV-1a checksum on .oktin open\n\
+               -h, --help             Show this help"
+        }
+        "run" => {
+            "Run inference on a model (auto-spawns daemon if needed; auto-pulls HF repo).\n\n\
+             Usage:\n  oktin run <model> [prompt] [flags]\n\n\
+             Flags:\n\
+               --cpu | --gpu | --hybrid | --auto   Select execution device\n\
+               --device <mode>                     Explicit device mode\n\
+               --q4 | --bf16                       Select weight precision (default: --q4)\n\
+               --quant <tier>                      Explicit quantization tier\n\
+               --socket <path>                     Override IPC socket path\n\
+               --verify-cache                      Verify full .oktin checksum on open\n\
+               -h, --help                          Show this help"
+        }
+        "pull" => {
+            "Pull a SafeTensors model from Hugging Face Hub (single or sharded).\n\n\
+             Usage:\n  oktin pull <owner/repo> [--revision <rev>]\n\n\
+             Flags:\n\
+               -h, --help   Show this help"
+        }
+        "list" | "ls" => {
+            "List locally installed models in ~/.local/share/oktin/models/.\n\n\
+             Usage:\n  oktin list\n  oktin ls\n\n\
+             Flags:\n\
+               -h, --help   Show this help"
+        }
+        "ps" => {
+            "List models currently loaded in the running daemon.\n\n\
+             Usage:\n  oktin ps [--socket <path>]\n\n\
+             Flags:\n\
+               --socket <path>   Override IPC socket path\n\
+               -h, --help        Show this help"
+        }
+        "show" => {
+            "Show metadata, format, and size information for an installed model.\n\n\
+             Usage:\n  oktin show <model>\n\n\
+             Flags:\n\
+               -h, --help   Show this help"
+        }
+        "stop" | "unload" => {
+            "Stop the running oktin daemon and release all RAM/VRAM.\n\n\
+             Usage:\n  oktin stop [--socket <path>]\n  oktin unload [--socket <path>]\n\n\
+             Flags:\n\
+               --socket <path>   Override IPC socket path\n\
+               -h, --help        Show this help"
+        }
+        "rm" => {
+            "Remove an installed model or clear its .oktin Q4 cache.\n\n\
+             Usage:\n  oktin rm <model> [--cache]\n\n\
+             Flags:\n\
+               --cache      Only remove cached .oktin Q4 files\n\
+               -h, --help   Show this help"
+        }
+        "trim" => {
+            "Reclaim daemon KV/scratch memory without unloading model weights.\n\n\
+             Usage:\n  oktin trim [--socket <path>]\n\n\
+             Flags:\n\
+               --socket <path>   Override IPC socket path\n\
+               -h, --help        Show this help"
+        }
+        "mode" => {
+            "Inspect or hot-switch the Elastic Governor mode on a running daemon.\n\n\
+             Usage:\n  oktin mode [auto|shared|dedicated] [--socket <path>]\n\n\
+             Flags:\n\
+               --socket <path>   Override IPC socket path\n\
+               -h, --help        Show this help"
+        }
+        "tune" => {
+            "Recommend quantization tier, KV mode, and GPU/CPU layer split for this host.\n\n\
+             Usage:\n  oktin tune [model] [--mode <auto|shared|dedicated>] [--json]\n\n\
+             Flags:\n\
+               --mode <governor>   Governor mode (auto | shared | dedicated)\n\
+               --json              Emit machine-readable JSON\n\
+               -h, --help          Show this help"
+        }
+        "eval-kl" => {
+            "Report per-tier quantization RMSE, SQNR, and logit-KL drift.\n\n\
+             Usage:\n  oktin eval-kl [--model <name|path>] [--quarot] [--quick] [--json]\n\n\
+             Flags:\n\
+               --model <name|path>   Evaluate live model logit-KL / PPL drift\n\
+               --quarot              Apply QuaRot Walsh-Hadamard rotation\n\
+               --quick               Fast 64-block weight reconstruction table\n\
+               --json                Emit machine-readable JSON\n\
+               -h, --help            Show this help"
+        }
+        "launch" => {
+            "Print environment configuration to connect external agents/clients to oktin-edge.\n\n\
+             Usage:\n  oktin launch <opencode|claude|pi|hermes|openclaw> [--url <http://127.0.0.1:8080>]\n\n\
+             Flags:\n\
+               --url <url>   Gateway base URL (default: http://127.0.0.1:8080)\n\
+               -h, --help    Show this help"
+        }
+        "calibrate" => {
+            "Probe and cache optimal GPU/CPU layer split and KV quantization settings.\n\n\
+             Usage:\n  oktin calibrate [--kv-quant <bf16|q8|k8v4|turbo>] [--dry-run]\n\n\
+             Flags:\n\
+               --kv-quant <mode>   Target KV cache quantization mode\n\
+               --dry-run           Print calibration plan without writing cache\n\
+               -h, --help          Show this help"
+        }
+        "doctor" => {
+            "Check CPU SIMD, system RAM, GPU VRAM, CUDA/Vulkan availability, and socket health.\n\n\
+             Usage:\n  oktin doctor\n\n\
+             Flags:\n\
+               -h, --help   Show this help"
+        }
+        "profile" => {
+            "Show hardware profile, SIMD features, and memory budgets.\n\n\
+             Usage:\n  oktin profile\n\n\
+             Flags:\n\
+               -h, --help   Show this help"
+        }
+        "status" => {
+            "Check daemon ping, governor state, and loaded models.\n\n\
+             Usage:\n  oktin status [--socket <path>]\n\n\
+             Flags:\n\
+               --socket <path>   Override IPC socket path\n\
+               -h, --help        Show this help"
+        }
+        "runs" => {
+            "Show recent stateless run telemetry receipts from runs.jsonl.\n\n\
+             Usage:\n  oktin runs [--limit <n>]\n\n\
+             Flags:\n\
+               --limit <n>   Number of recent entries to print (default: 20)\n\
+               -h, --help    Show this help"
+        }
+        _ => return false,
+    };
+    println!("{text}");
+    true
 }
 
 fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -217,6 +368,9 @@ fn cmd_up(args: &[String]) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
+    if args.iter().any(|a| a == "--verify-cache") {
+        std::env::set_var("OKTIN_VERIFY_CACHE", "1");
+    }
     let model_path = parse_flag_value(args, "--model").map(PathBuf::from);
     let device_mode = parse_flag_value(args, "--device")
         .map(|s| DeviceMode::parse(&s))
@@ -236,7 +390,7 @@ fn cmd_up(args: &[String]) {
     if device_mode != DeviceMode::Cpu {
         match quant_policy {
             oktin_core::cpu_engine::CpuQuantPolicy::Fixed(t)
-                if t != oktin_core::quant_ladder::QuantTier::Q4G64 =>
+                if t != oktin_quant::quant_ladder::QuantTier::Q4G64 =>
             {
                 eprintln!(
                     "Note: CUDA backend executes Q4_G64/BF16 natively; requested {} will use Q4_G64 on GPU. Pass --device cpu for full Q2_I64–Q8_G64 ladder execution.",
@@ -398,10 +552,10 @@ fn cmd_up(args: &[String]) {
                     oktin_hw::profile::OktinDeviceProfile::detect(governor_mode, None);
                 let hot_ram_mb = state.profile.budget.hot_ram_budget_mb;
                 let fit =
-                    oktin_core::quant_ladder::plan_exact_fit_bpw(total_params, hot_ram_mb, 256);
+                    oktin_quant::quant_ladder::plan_exact_fit_bpw(total_params, hot_ram_mb, 256);
                 let chosen = fit
                     .bulk_tier
-                    .max(oktin_core::quant_ladder::QuantTier::Q4G64);
+                    .max(oktin_quant::quant_ladder::QuantTier::Q4G64);
                 quant_policy = oktin_core::cpu_engine::CpuQuantPolicy::Auto(chosen);
                 println!(
                     "Exact-Fit Profile  : {} ({:.2} bpw eff, ~{} MB est / {} MB hot RAM, page={}B, storage={:?})",
@@ -488,7 +642,10 @@ fn cmd_up(args: &[String]) {
                 let weights_per_layer =
                     (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
                 let kv_per_layer = match kv_quant {
-                    oktin_cuda::resident::KvQuantMode::K8V4 => (3 * (max_seq as u64) * kv_dim) / 2,
+                    oktin_cuda::resident::KvQuantMode::K8V4
+                    | oktin_cuda::resident::KvQuantMode::Turbo => {
+                        (3 * (max_seq as u64) * kv_dim) / 2
+                    }
                     oktin_cuda::resident::KvQuantMode::Q8 => 2 * (max_seq as u64) * kv_dim,
                     oktin_cuda::resident::KvQuantMode::Bf16 => 4 * (max_seq as u64) * kv_dim,
                 };
@@ -750,6 +907,9 @@ fn ensure_daemon_running(
         cmd.arg("--model").arg(model_arg);
     }
 
+    if env::var("OKTIN_VERIFY_CACHE").ok().as_deref() == Some("1") {
+        cmd.arg("--verify-cache");
+    }
     cmd.spawn()
         .map_err(|e| format!("failed to auto-spawn oktin daemon: {e}"))?;
 
@@ -852,6 +1012,10 @@ fn cmd_run(args: &[String]) {
             }
             "--bf16" => {
                 quant_override = Some("bf16");
+                continue;
+            }
+            "--verify-cache" => {
+                std::env::set_var("OKTIN_VERIFY_CACHE", "1");
                 continue;
             }
             _ => positional.push(arg.as_str()),
@@ -1035,54 +1199,12 @@ fn cmd_run(args: &[String]) {
     }
 }
 
-fn cmd_chat(args: &[String]) {
-    let socket_path = parse_flag_value(args, "--socket")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_socket_path);
-    let model = parse_flag_value(args, "--model").unwrap_or_default();
-
-    let mut prompt_parts = Vec::new();
-    let mut skip_next = false;
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if arg == "--socket" || arg == "--model" {
-            skip_next = true;
-            continue;
-        }
-        prompt_parts.push(arg.as_str());
-    }
-
-    if prompt_parts.is_empty() {
-        eprintln!("Error: prompt is required. Usage: oktin chat <prompt>");
-        process::exit(1);
-    }
-
-    let prompt = prompt_parts.join(" ");
-    let mut client = match IpcClient::connect_at(&socket_path) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!(
-                "Cannot connect to daemon at {} ({err})",
-                socket_path.display()
-            );
-            process::exit(1);
-        }
-    };
-
-    if !stream_prompt(&mut client, "chat-1", &model, &prompt) {
-        process::exit(1);
-    }
-}
-
-fn cmd_home_interactive(args: &[String]) {
+fn cmd_default(args: &[String]) {
     let socket_path = parse_flag_value(args, "--socket")
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
-    // If stdin is piped (e.g. echo "halo" | oktin), fallback directly to plain-text
+    // If stdin is piped (e.g. echo "halo" | oktin), run inference directly.
     if !io::stdin().is_terminal() {
         let mut line = String::new();
         if io::stdin().lock().read_line(&mut line).is_ok() && !line.trim().is_empty() {
@@ -1113,14 +1235,8 @@ fn cmd_home_interactive(args: &[String]) {
         return;
     }
 
-    // Interactive terminal entry: launch TUI home / model picker immediately.
-    // The chosen model will be mounted into the daemon when selected in the picker.
-    let mut app = TuiApp::new(socket_path, None);
-    let _ = app.connect_ipc();
-    if let Err(err) = run_interactive_tui(app) {
-        eprintln!("TUI error: {err}");
-        process::exit(1);
-    }
+    let _ = socket_path;
+    print_usage();
 }
 
 fn cmd_list() {
@@ -1620,9 +1736,9 @@ fn cmd_tune(args: &[String]) {
     let gpu = CudaDeviceInfo::detect();
     let plan = oktin_hw::governor::sample_live_plan(mode, profile.memory.total_mb);
     let bulk_tier = if profile.memory.total_mb <= 6144 {
-        oktin_core::quant_ladder::QuantTier::Q3I64
+        oktin_quant::quant_ladder::QuantTier::Q3I64
     } else {
-        oktin_core::quant_ladder::QuantTier::Q4G64
+        oktin_quant::quant_ladder::QuantTier::Q4G64
     };
     let cuda_arg = if gpu.available {
         Some((gpu.name.clone(), gpu.compute_cap.clone()))
@@ -1651,9 +1767,9 @@ fn cmd_tune(args: &[String]) {
         };
     let exact_fit = if gpu.available {
         let vram = VramBudget::from_info_with_rounding(&gpu, 512);
-        oktin_core::quant_ladder::plan_exact_fit_bpw(model_params, vram.usable_vram_mb, 128)
+        oktin_quant::quant_ladder::plan_exact_fit_bpw(model_params, vram.usable_vram_mb, 128)
     } else {
-        oktin_core::quant_ladder::plan_exact_fit_bpw(
+        oktin_quant::quant_ladder::plan_exact_fit_bpw(
             model_params,
             profile.budget.hot_ram_budget_mb,
             128,
@@ -1702,7 +1818,7 @@ fn cmd_tune(args: &[String]) {
     );
     println!(
         "Protected Tensors  : embed/lm_head -> {}, first/last 2 layers & v/o -> {}",
-        bulk_tier.max(oktin_core::quant_ladder::QuantTier::Q6G64),
+        bulk_tier.max(oktin_quant::quant_ladder::QuantTier::Q6G64),
         bulk_tier.upgrade()
     );
     println!("KV Cache Quant     : {}", plan.recommended_kv_quant);
@@ -1725,7 +1841,7 @@ fn cmd_tune(args: &[String]) {
 }
 
 fn cmd_eval_kl(args: &[String]) {
-    use oktin_core::quant_ladder::{
+    use oktin_quant::quant_ladder::{
         dequantize_block, eval_weight_fidelity, quantize_block, QuantTier, WeightFidelityReport,
         LADDER_GROUP_SIZE,
     };
@@ -1948,7 +2064,7 @@ fn cmd_eval_kl(args: &[String]) {
         let mut rec_blocks: Vec<[f32; LADDER_GROUP_SIZE]> = Vec::with_capacity(ref_blocks.len());
         for (bi, ref_row) in ref_blocks.iter().enumerate() {
             let src_row = if use_quarot {
-                let r = oktin_core::hadamard_quant::rotate_weight_row_quarot(
+                let r = oktin_quant::hadamard_quant::rotate_weight_row_quarot(
                     ref_row,
                     LADDER_GROUP_SIZE,
                     0x517c_c1b7_2722_0a95 ^ (bi as u64),
@@ -2064,14 +2180,59 @@ fn cmd_launch(args: &[String]) {
     }
 }
 
+fn cmd_runs(args: &[String]) {
+    let limit: usize = parse_flag_value(args, "--limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let path = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        PathBuf::from(xdg).join("oktin").join("runs.jsonl")
+    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("oktin")
+            .join("runs.jsonl")
+    } else {
+        std::env::temp_dir().join("oktin-runs.jsonl")
+    };
+    let Ok(txt) = std::fs::read_to_string(&path) else {
+        println!("No run receipts recorded yet at {}", path.display());
+        return;
+    };
+    let lines: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
+    for line in lines.iter().rev().take(limit).rev() {
+        println!("{line}");
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        cmd_home_interactive(&args);
+        cmd_default(&args);
         return;
     };
 
+    if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+        if print_command_help(cmd) {
+            return;
+        }
+        print_usage();
+        return;
+    }
+
     match cmd {
+        "help" | "--help" | "-h" => {
+            if let Some(sub) = args.get(1) {
+                if !print_command_help(sub) {
+                    eprintln!("Unknown command '{sub}'\n");
+                    print_usage();
+                    process::exit(1);
+                }
+            } else {
+                print_usage();
+            }
+        }
         "profile" => cmd_profile(),
         "doctor" => cmd_doctor(),
         "up" | "serve" => cmd_up(&args[1..]),
@@ -2089,11 +2250,10 @@ fn main() {
         "calibrate" => cmd_calibrate(&args[1..]),
         "pull" => cmd_pull(&args[1..]),
         "status" => cmd_status(&args[1..]),
-        "chat" => cmd_chat(&args[1..]),
+        "runs" => cmd_runs(&args[1..]),
         "version" | "--version" | "-v" => {
             println!("oktin version is {}", env!("CARGO_PKG_VERSION"))
         }
-        "help" | "--help" | "-h" => print_usage(),
         other => {
             eprintln!("Unknown command '{other}'\n");
             print_usage();
