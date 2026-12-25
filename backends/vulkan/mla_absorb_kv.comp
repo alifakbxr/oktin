@@ -1,0 +1,31 @@
+#version 450
+// Oktin MLA latent KV projection absorption (Vulkan 1.3, strictly FP64-free).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint latent_dim;
+    uint out_dim;
+} pc;
+
+layout(std430, binding = 0) readonly buffer LatentKV {
+    float latent[];
+};
+
+layout(std430, binding = 1) readonly buffer AbsorbW {
+    float w[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutProj {
+    float out_y[];
+};
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.out_dim) return;
+    uint base = row * pc.latent_dim;
+    float sum = 0.0;
+    for (uint i = 0u; i < pc.latent_dim; ++i) {
+        sum = fma(latent[i], w[base + i], sum);
+    }
+    out_y[row] = sum;
+}

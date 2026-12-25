@@ -15,31 +15,7 @@ impl Default for SpeculativeConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct SpeculativeStats {
-    pub rounds: usize,
-    pub proposed: usize,
-    pub accepted: usize,
-    pub emitted: usize,
-}
-
-impl SpeculativeStats {
-    pub fn acceptance_rate(&self) -> f64 {
-        if self.proposed == 0 {
-            0.0
-        } else {
-            self.accepted as f64 / self.proposed as f64
-        }
-    }
-
-    pub fn avg_tokens_per_round(&self) -> f64 {
-        if self.rounds == 0 {
-            0.0
-        } else {
-            self.emitted as f64 / self.rounds as f64
-        }
-    }
-}
+pub use oktin_protocol::SpeculativeStats;
 
 /// Verifies `draft_tokens` sequentially against `verify_next(prev_token)` (the target model's
 /// exact greedy next token given the context up to and including `prev_token`).

@@ -806,4 +806,47 @@ mod tests {
             }
         }
     }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_rem07_sm_version_l2_reset_and_multi_seq_pool() {
+        let (maj, min) = resident::cuda_sm_version().expect("cuda_sm_version");
+        assert!(maj >= 7, "expected sm_7x+, got sm_{maj}{min}");
+        assert_eq!(resident::cuda_supports_tma_wgmma(), maj >= 9);
+        resident::cuda_l2_reset_window().expect("cuda_l2_reset_window");
+
+        let mut pool = resident::MultiSeqKvPool::new(2, 1024);
+        assert_eq!(pool.max_slots(), 2);
+        assert_eq!(pool.active_slots(), 0);
+        let s0 = pool.allocate_slot(101).expect("slot for seq 101");
+        let s1 = pool.allocate_slot(202).expect("slot for seq 202");
+        assert_ne!(s0, s1);
+        assert_eq!(pool.allocate_slot(101), Some(s0));
+        assert_eq!(pool.allocate_slot(303), None);
+        assert_eq!(pool.slot_offset(202), Some(s1 * 1024));
+        assert!(pool.release_slot(101));
+        assert_eq!(pool.active_slots(), 1);
+        assert_eq!(pool.allocate_slot(303), Some(s0));
+        pool.reset_all();
+        assert_eq!(pool.active_slots(), 0);
+
+        // Live GPU Fast-TurboQuant FWHT norm-preservation parity
+        let mut v: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let norm_before: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        resident::turbo_fwht_rotate_f32(&mut v, 1, 64, 0xCAFE_BABE).expect("turbo_fwht_rotate_f32");
+        let norm_after: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(
+            (norm_before - norm_after).abs() < 1e-3,
+            "FWHT did not preserve norm: {norm_before} vs {norm_after}"
+        );
+
+        // Live GPU Q4 branchless unpack parity
+        let packed = vec![0x97u8; 32]; // low=7 (-1), high=9 (+1)
+        let scale_bf16 = (0.5f32.to_bits() >> 16) as u16;
+        let unpacked =
+            resident::q4_unpack_magic_bf16(&packed, &[scale_bf16], 1, 64).expect("q4_unpack");
+        let u0 = f32::from_bits((unpacked[0] as u32) << 16);
+        let u1 = f32::from_bits((unpacked[1] as u32) << 16);
+        assert!((u0 - (-0.5)).abs() < 1e-3 && (u1 - 0.5).abs() < 1e-3);
+    }
 }

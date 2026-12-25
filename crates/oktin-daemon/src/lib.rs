@@ -1,7 +1,7 @@
 pub mod calibrate;
 pub mod cuda_loader;
 
-use oktin_core::{BpeTokenizer, EngineError, TransformerEngine};
+use oktin_core::{EngineError, TransformerEngine};
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{
     format_cancelled, format_delta, format_done, format_error, format_models_list, format_pong,
@@ -9,6 +9,9 @@ use oktin_ipc::{
     TokenUsage,
 };
 use oktin_loader::{open_model_auto, MappedModel, ModelFormatLoader};
+use oktin_protocol::{RunReceipt, ZdrMode, ZdrPolicy};
+use oktin_scheduler::{BatchScheduler, BatchTicket};
+use oktin_tokenizer::BpeTokenizer;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -23,6 +26,7 @@ pub struct DaemonState {
     pub tokenizer: Option<BpeTokenizer>,
     pub model_name: String,
     pub engine: Mutex<TransformerEngine>,
+    pub backend_engine: Mutex<Option<Box<dyn oktin_backend::ComputeBackend>>>,
     pub cpu_q4_engine: Mutex<Option<oktin_core::CpuResidentEngine>>,
     #[cfg(feature = "cuda")]
     pub cuda_engine: Mutex<Option<oktin_cuda::resident::ResidentCudaEngine>>,
@@ -36,8 +40,9 @@ pub struct DaemonState {
     pub live_yield_ms: AtomicU64,
     pub live_trim_level: AtomicU8,
     pub active_requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    pub batch_scheduler: oktin_core::batch::BatchScheduler,
+    pub batch_scheduler: BatchScheduler,
     pub arch_desc: oktin_loader::arch::ArchDescriptor,
+    pub zdr: ZdrPolicy,
 }
 
 impl DaemonState {
@@ -52,15 +57,11 @@ impl DaemonState {
         tokenizer: Option<BpeTokenizer>,
         model_name: String,
     ) -> Self {
-        let cold_dir = oktin_ipc::default_socket_path()
-            .parent()
-            .map(|p| p.join("oktin_cold_kv"));
+        // ZDR-by-default (`ZdrMode::Strict`): never spill KV cache blocks to disk unless explicitly opted in.
+        let cold_dir = None;
         let mut engine =
             TransformerEngine::from_loader_profile(&profile, model.as_deref(), cold_dir);
-        let restored = engine.kv_cache_mut().restore_from_disk();
-        if restored > 0 {
-            eprintln!("[kv] restored {restored} persisted prefix block(s) from disk");
-        }
+        engine.set_allow_prefix_cache(false);
 
         let arch_desc = Self::detect_arch(&model_name);
         Self {
@@ -69,6 +70,7 @@ impl DaemonState {
             tokenizer,
             model_name,
             engine: Mutex::new(engine),
+            backend_engine: Mutex::new(None),
             cpu_q4_engine: Mutex::new(None),
             #[cfg(feature = "cuda")]
             cuda_engine: Mutex::new(None),
@@ -82,9 +84,19 @@ impl DaemonState {
             live_yield_ms: AtomicU64::new(0),
             live_trim_level: AtomicU8::new(0),
             active_requests: Mutex::new(HashMap::new()),
-            batch_scheduler: oktin_core::batch::BatchScheduler::new(1, 32),
+            batch_scheduler: BatchScheduler::new(1, 32),
             arch_desc,
+            zdr: ZdrPolicy::strict(),
         }
+    }
+
+    /// Updates the active ZDR policy. Note that `Strict` and `Ephemeral` unconditionally
+    /// block disk KV spill, `runs.jsonl` telemetry, and cross-request prefix cache reuse.
+    pub fn set_zdr_policy(&mut self, zdr: ZdrPolicy) {
+        if let Ok(mut eng) = self.engine.lock() {
+            eng.set_allow_prefix_cache(zdr.allow_prefix_cache);
+        }
+        self.zdr = zdr;
     }
 
     fn detect_arch(model_name: &str) -> oktin_loader::arch::ArchDescriptor {
@@ -170,6 +182,12 @@ impl DaemonState {
                 }
             }
         });
+    }
+
+    pub fn set_backend_engine(&self, engine: Box<dyn oktin_backend::ComputeBackend>) {
+        if let Ok(mut g) = self.backend_engine.lock() {
+            *g = Some(engine);
+        }
     }
 
     pub fn set_cpu_q4_engine(&self, engine: oktin_core::CpuResidentEngine) {
@@ -299,7 +317,7 @@ pub fn handle_connection(stream: IpcStream, state: Arc<DaemonState>) {
     }
 }
 
-fn tokenize_words(text: &str) -> Vec<u32> {
+pub(crate) fn tokenize_words(text: &str) -> Vec<u32> {
     text.split_whitespace()
         .map(|word| {
             let mut h = 5381u32;
@@ -311,7 +329,55 @@ fn tokenize_words(text: &str) -> Vec<u32> {
         .collect()
 }
 
-fn emit_delta_checked(
+pub(crate) fn append_daemon_run_receipt(zdr: &ZdrPolicy, receipt: RunReceipt) {
+    if !zdr.allow_runs_log {
+        return;
+    }
+    let path = if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.trim().is_empty() {
+            Some(
+                std::path::PathBuf::from(xdg)
+                    .join("oktin")
+                    .join("runs.jsonl"),
+            )
+        } else {
+            None
+        }
+    } else {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("oktin")
+                    .join("runs.jsonl")
+            })
+    };
+    let Some(path) = path else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(path) {
+        let _ = writeln!(file, "{}", receipt.to_json_line());
+    }
+}
+
+pub(crate) fn emit_delta_checked(
     writer: &Arc<Mutex<IpcStream>>,
     req_id: &str,
     piece: &str,
@@ -329,564 +395,10 @@ fn emit_delta_checked(
     write_ndjson_line(writer, &format_delta(req_id, piece)).is_ok()
 }
 
-fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<Mutex<IpcStream>>) {
-    match req.method {
-        Method::Ping => {
-            let _ = write_ndjson_line(writer, &format_pong(&req.id));
-        }
-        Method::ModelsList => {
-            let models = state.descriptors();
-            let _ = write_ndjson_line(writer, &format_models_list(&req.id, &models));
-        }
-        Method::SessionClear => {
-            if let Ok(mut engine_guard) = state.engine.lock() {
-                engine_guard.clear_session_kv();
-            }
-            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
-                if let Some(ref mut ce) = *cq {
-                    ce.clear_kv();
-                }
-            }
-            #[cfg(feature = "cuda")]
-            {
-                if let Ok(mut cg) = state.cuda_engine.lock() {
-                    if let Some(ref mut ce) = *cg {
-                        ce.clear_kv();
-                    }
-                }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
-                    if let Some(ref mut de) = *dg {
-                        de.clear_kv();
-                    }
-                }
-            }
-            let _ = write_ndjson_line(writer, &format_pong(&req.id));
-        }
-        Method::Trim => {
-            #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-            let mut reclaimed_bytes = 0usize;
-            if let Ok(mut engine_guard) = state.engine.lock() {
-                let saved = engine_guard.kv_cache_mut().persist_hot_blocks();
-                if saved > 0 {
-                    eprintln!("[kv] persisted {saved} prefix block(s) to disk before trim");
-                }
-                engine_guard.clear_session_kv();
-            }
-            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
-                if let Some(ref mut ce) = *cq {
-                    ce.clear_kv();
-                }
-            }
-            #[cfg(feature = "cuda")]
-            {
-                if let Ok(mut cg) = state.cuda_engine.lock() {
-                    if let Some(ref mut ce) = *cg {
-                        reclaimed_bytes += ce.trim_memory();
-                    }
-                }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
-                    if let Some(ref mut de) = *dg {
-                        reclaimed_bytes += de.trim_memory();
-                    }
-                }
-            }
-            let _ = write_ndjson_line(writer, &oktin_ipc::format_trimmed(&req.id, reclaimed_bytes));
-        }
-        Method::ModeSet => {
-            let mode_str = req.prompt.as_deref().unwrap_or("");
-            let Some(new_mode) = oktin_hw::governor::GovernorMode::parse(mode_str) else {
-                let _ = write_ndjson_line(
-                    writer,
-                    &format_error(
-                        &req.id,
-                        "invalid_mode",
-                        "Expected mode: auto | shared | dedicated",
-                    ),
-                );
-                return;
-            };
-            state.set_governor_mode(new_mode);
-            let plan =
-                oktin_hw::governor::sample_live_plan(new_mode, state.profile.memory.total_mb);
-            let _ = write_ndjson_line(
-                writer,
-                &oktin_ipc::format_governor_status(
-                    &req.id,
-                    plan.mode.as_str(),
-                    plan.trim_level.as_str(),
-                    plan.prefill_chunk,
-                    plan.yield_ms,
-                    plan.psi_mem_some,
-                    plan.thermal_c,
-                ),
-            );
-        }
-        Method::GovernorStatus => {
-            let mode = state
-                .governor_mode
-                .lock()
-                .map(|g| *g)
-                .unwrap_or(oktin_hw::governor::GovernorMode::Auto);
-            let plan = oktin_hw::governor::sample_live_plan(mode, state.profile.memory.total_mb);
-            let _ = write_ndjson_line(
-                writer,
-                &oktin_ipc::format_governor_status(
-                    &req.id,
-                    plan.mode.as_str(),
-                    plan.trim_level.as_str(),
-                    plan.prefill_chunk,
-                    plan.yield_ms,
-                    plan.psi_mem_some,
-                    plan.thermal_c,
-                ),
-            );
-        }
-        Method::SessionConfig => {
-            let mut cfg = oktin_core::cpu_engine::SamplingConfig::default();
-            let mut req_json_mode: Option<bool> = None;
-            if let Some(spec) = req.prompt.as_deref() {
-                for pair in spec.split(';') {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        match k.trim() {
-                            "temperature" => {
-                                if let Ok(f) = v.trim().parse::<f32>() {
-                                    cfg.temperature = f.clamp(0.0, 2.0);
-                                }
-                            }
-                            "top_p" => {
-                                if let Ok(f) = v.trim().parse::<f32>() {
-                                    cfg.top_p = f.clamp(0.01, 1.0);
-                                }
-                            }
-                            "top_k" => {
-                                if let Ok(n) = v.trim().parse::<usize>() {
-                                    cfg.top_k = n;
-                                }
-                            }
-                            "repeat_penalty" => {
-                                if let Ok(f) = v.trim().parse::<f32>() {
-                                    cfg.repeat_penalty = f.clamp(1.0, 2.0);
-                                }
-                            }
-                            "seed" => {
-                                if let Ok(s) = v.trim().parse::<u64>() {
-                                    cfg.seed = s;
-                                }
-                            }
-                            "max_tokens" | "num_predict" => {
-                                if let Ok(m) = v.trim().parse::<usize>() {
-                                    cfg.max_tokens = m.clamp(1, 2048);
-                                }
-                            }
-                            "json_mode" => {
-                                req_json_mode = Some(matches!(v.trim(), "1" | "true"));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            if let Some(jm) = req_json_mode {
-                state.json_mode.store(jm, Ordering::SeqCst);
-            }
-            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
-                if let Some(ref mut ce) = *cq {
-                    ce.set_sampling(cfg);
-                }
-            }
-            #[cfg(feature = "cuda")]
-            {
-                if let Ok(mut cg) = state.cuda_engine.lock() {
-                    if let Some(ref mut ce) = *cg {
-                        ce.set_sampling(cfg);
-                    }
-                }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
-                    if let Some(ref mut de) = *dg {
-                        de.set_sampling(cfg);
-                    }
-                }
-            }
-            let _ = write_ndjson_line(writer, &format_pong(&req.id));
-        }
-        Method::InferCancel => {
-            let target = req.target_id.as_deref().unwrap_or("");
-            if target.is_empty() {
-                let _ = write_ndjson_line(
-                    writer,
-                    &format_error(&req.id, "missing_target_id", "target_id is required"),
-                );
-                return;
-            }
-            let cancelled = state.cancel_request(target);
-            if cancelled {
-                let _ = write_ndjson_line(writer, &format_cancelled(&req.id, target));
-            } else {
-                let _ = write_ndjson_line(
-                    writer,
-                    &format_error(
-                        &req.id,
-                        "not_found",
-                        &format!("active request '{target}' not found"),
-                    ),
-                );
-            }
-        }
-        Method::InferStream => {
-            let prompt = req.prompt.as_deref().unwrap_or("");
-            if prompt.is_empty() {
-                let _ = write_ndjson_line(
-                    writer,
-                    &format_error(&req.id, "missing_prompt", "prompt is required"),
-                );
-                return;
-            }
+mod dispatch;
+pub(crate) use dispatch::dispatch_request;
 
-            let cancel_flag = state.register_request(&req.id);
-            let started = Instant::now();
-            // Acquire a scheduler slot (RAII release on exit/cancel/panic).
-            if let Err(reason) = state
-                .batch_scheduler
-                .enqueue(oktin_core::batch::BatchTicket {
-                    request_id: req.id.clone(),
-                    tenant_id: "local".to_string(),
-                    prompt_tokens: prompt.len().div_ceil(4),
-                    max_new_tokens: 512,
-                })
-            {
-                state.unregister_request(&req.id);
-                let _ = write_ndjson_line(writer, &format_error(&req.id, "busy", reason));
-                return;
-            }
-            let _slot_guards = state.batch_scheduler.admit_next_batch();
-
-            let token_ids = if let Some(tok) = &state.tokenizer {
-                let rs = state.arch_desc.chat_role_start;
-                if (!rs.is_empty() && prompt.contains(rs)) || prompt.contains("<|im_start|>") {
-                    // Already formatted as multi-turn chat prompt; do not double-wrap.
-                    tok.encode_with_special(prompt)
-                } else {
-                    let formatted = tok.format_chatml(None, prompt);
-                    tok.encode_with_special(&formatted)
-                }
-            } else {
-                tokenize_words(prompt)
-            };
-
-            if let Some(loader) = &state.model {
-                // Consume json_mode once per InferStream across both CPU and CUDA paths
-                // so a CPU-only build never leaves the flag stuck on.
-                #[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
-                let mut json_constraint = state
-                    .json_mode
-                    .swap(false, Ordering::SeqCst)
-                    .then(oktin_core::grammar::JsonConstraint::object);
-                let eos_id = state
-                    .tokenizer
-                    .as_ref()
-                    .and_then(|t| t.encode_special("<|im_end|>").or_else(|| t.eos_token_id()))
-                    .or_else(|| loader.metadata().eos_token_id);
-
-                #[cfg(feature = "cuda")]
-                {
-                    let avail_ram_mb = oktin_hw::available_ram_mb();
-                    if let Ok(mut cg) = state.cuda_engine.lock() {
-                        if let Some(ref mut ce) = *cg {
-                            if avail_ram_mb < 512 {
-                                let freed = ce.trim_memory();
-                                eprintln!(
-                                    "[pressure] low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB KV/scratch",
-                                    freed as f64 / (1024.0 * 1024.0)
-                                );
-                            }
-                            ce.set_governor_hints(
-                                state.live_prefill_chunk.load(Ordering::Relaxed),
-                                state.live_yield_ms.load(Ordering::Relaxed),
-                            );
-                            let mut ttft_ms: u64 = 0;
-                            let mut first = true;
-                            let mut cancelled = false;
-                            let max_new = ce.sampling.max_tokens.clamp(1, 2048);
-                            let mut draft_guard = if ce.sampling.temperature <= 0.0 {
-                                state.draft_cuda_engine.lock().ok()
-                            } else {
-                                None
-                            };
-                            let gpu_res = if let Some(draft) =
-                                draft_guard.as_mut().and_then(|g| g.as_mut())
-                            {
-                                let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                                ce.generate_speculative_stream(
-                                    draft,
-                                    &token_ids,
-                                    max_new,
-                                    eos_id,
-                                    draft_k,
-                                    |tok_id| {
-                                        if cancel_flag.load(Ordering::SeqCst) {
-                                            cancelled = true;
-                                            return false;
-                                        }
-                                        if first {
-                                            ttft_ms = started.elapsed().as_millis() as u64;
-                                            first = false;
-                                        }
-                                        let piece = if let Some(tok) = &state.tokenizer {
-                                            tok.decode(&[tok_id])
-                                        } else {
-                                            format!("<tok{tok_id}> ")
-                                        };
-                                        emit_delta_checked(
-                                            writer,
-                                            &req.id,
-                                            &piece,
-                                            &mut json_constraint,
-                                        )
-                                    },
-                                )
-                                .map(|(c, p, o, stats)| {
-                                    if stats.proposed > 0 {
-                                        eprintln!(
-                                            "[spec] rounds={} proposed={} accepted={} ({:.1}%) avg_emit={:.2}",
-                                            stats.rounds,
-                                            stats.proposed,
-                                            stats.accepted,
-                                            stats.acceptance_rate() * 100.0,
-                                            stats.avg_tokens_per_round(),
-                                        );
-                                    }
-                                    (c, p, o)
-                                })
-                            } else {
-                                ce.generate_stream_with_cancel(
-                                    &token_ids,
-                                    max_new,
-                                    eos_id,
-                                    &mut || cancel_flag.load(Ordering::SeqCst),
-                                    |tok_id| {
-                                        if cancel_flag.load(Ordering::SeqCst) {
-                                            cancelled = true;
-                                            return false;
-                                        }
-                                        if first {
-                                            ttft_ms = started.elapsed().as_millis() as u64;
-                                            first = false;
-                                        }
-                                        let piece = if let Some(tok) = &state.tokenizer {
-                                            tok.decode(&[tok_id])
-                                        } else {
-                                            format!("<tok{tok_id}> ")
-                                        };
-                                        emit_delta_checked(
-                                            writer,
-                                            &req.id,
-                                            &piece,
-                                            &mut json_constraint,
-                                        )
-                                    },
-                                )
-                            };
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                cancelled = true;
-                            }
-                            state.unregister_request(&req.id);
-                            if cancelled {
-                                let _ =
-                                    write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
-                                return;
-                            }
-                            match gpu_res {
-                                Ok((cached_tokens, _new_prefill, output_tokens)) => {
-                                    let _ = write_ndjson_line(
-                                        writer,
-                                        &format_done(
-                                            &req.id,
-                                            TokenUsage {
-                                                prompt_tokens: token_ids.len() as u64,
-                                                cached_tokens: cached_tokens as u64,
-                                                output_tokens: output_tokens as u64,
-                                                ttft_ms,
-                                            },
-                                        ),
-                                    );
-                                }
-                                Err(err) => {
-                                    let _ = write_ndjson_line(
-                                        writer,
-                                        &format_error(&req.id, "cuda_error", &err.to_string()),
-                                    );
-                                }
-                            }
-                            return;
-                        }
-                    }
-                }
-
-                if let Ok(mut cq) = state.cpu_q4_engine.lock() {
-                    if let Some(ref mut ce) = *cq {
-                        ce.set_governor_hints(
-                            state.live_prefill_chunk.load(Ordering::Relaxed),
-                            state.live_yield_ms.load(Ordering::Relaxed),
-                        );
-                        let mut ttft_ms: u64 = 0;
-                        let mut first = true;
-                        let mut cancelled = false;
-                        let max_new = ce.sampling.max_tokens.clamp(1, 2048);
-                        let (cached_tokens, _new_prefill, output_tokens) =
-                            ce.generate_stream(&token_ids, max_new, eos_id, |tok_id| {
-                                if cancel_flag.load(Ordering::SeqCst) {
-                                    cancelled = true;
-                                    return false;
-                                }
-                                if first {
-                                    ttft_ms = started.elapsed().as_millis() as u64;
-                                    first = false;
-                                }
-                                let piece = if let Some(tok) = &state.tokenizer {
-                                    tok.decode(&[tok_id])
-                                } else {
-                                    format!("<tok{tok_id}> ")
-                                };
-                                emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
-                            });
-                        state.unregister_request(&req.id);
-                        if cancelled {
-                            let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
-                        } else {
-                            let _ = write_ndjson_line(
-                                writer,
-                                &format_done(
-                                    &req.id,
-                                    TokenUsage {
-                                        prompt_tokens: token_ids.len() as u64,
-                                        cached_tokens: cached_tokens as u64,
-                                        output_tokens: output_tokens as u64,
-                                        ttft_ms,
-                                    },
-                                ),
-                            );
-                        }
-                        return;
-                    }
-                }
-
-                let mut engine_guard = match state.engine.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        let _ = write_ndjson_line(
-                            writer,
-                            &format_error(&req.id, "engine_lock_error", "failed to acquire engine"),
-                        );
-                        state.unregister_request(&req.id);
-                        return;
-                    }
-                };
-                let mut ttft_ms: u64 = 0;
-                let mut first = true;
-                let mut cancelled = false;
-                let layer_streaming = matches!(
-                    state.profile.policy.madvise,
-                    oktin_hw::MadviseHint::Sequential
-                );
-
-                let stream_res = engine_guard.generate_stream_with_loader(
-                    loader.as_ref(),
-                    None,
-                    &state.model_name,
-                    &token_ids,
-                    512,
-                    eos_id,
-                    layer_streaming,
-                    |tok_id| {
-                        if cancel_flag.load(Ordering::SeqCst) {
-                            cancelled = true;
-                            return false;
-                        }
-                        if first {
-                            ttft_ms = started.elapsed().as_millis() as u64;
-                            first = false;
-                        }
-                        let piece = if let Some(tok) = &state.tokenizer {
-                            tok.decode(&[tok_id])
-                        } else {
-                            format!("<tok{tok_id}> ")
-                        };
-                        emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
-                    },
-                );
-
-                state.unregister_request(&req.id);
-
-                if cancelled {
-                    let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
-                    return;
-                }
-
-                match stream_res {
-                    Ok((cached_tokens, _new_prefill, output_tokens)) => {
-                        let _ = write_ndjson_line(
-                            writer,
-                            &format_done(
-                                &req.id,
-                                TokenUsage {
-                                    prompt_tokens: token_ids.len() as u64,
-                                    cached_tokens: cached_tokens as u64,
-                                    output_tokens: output_tokens as u64,
-                                    ttft_ms,
-                                },
-                            ),
-                        );
-                    }
-                    Err(EngineError::PreFlightBudgetExceeded {
-                        estimated_mb,
-                        budget_mb,
-                        suggestion,
-                    }) => {
-                        let _ = write_ndjson_line(
-                            writer,
-                            &format_preflight_rejected(
-                                &req.id,
-                                &format!(
-                                    "ram_budget_exceeded (estimated {estimated_mb} MB > budget {budget_mb} MB)"
-                                ),
-                                suggestion,
-                            ),
-                        );
-                    }
-                    Err(err) => {
-                        let _ = write_ndjson_line(
-                            writer,
-                            &format_error(&req.id, "engine_forward_error", &err.to_string()),
-                        );
-                    }
-                }
-                return;
-            }
-
-            state.unregister_request(&req.id);
-            let _ = write_ndjson_line(
-                writer,
-                &format_error(
-                    &req.id,
-                    "no_model_loaded",
-                    "No model weights loaded. Start daemon with --model <name|path> or install one with 'oktin pull <hf-repo>'.",
-                ),
-            );
-        }
-        Method::Unknown(other) => {
-            let _ = write_ndjson_line(
-                writer,
-                &format_error(
-                    &req.id,
-                    "unknown_method",
-                    &format!("unsupported method '{other}'"),
-                ),
-            );
-        }
-    }
-}
-
-fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> std::io::Result<()> {
+pub(crate) fn write_ndjson_line(writer: &Arc<Mutex<IpcStream>>, line: &str) -> std::io::Result<()> {
     let mut guard = writer
         .lock()
         .map_err(|_| std::io::Error::other("writer mutex poisoned"))?;

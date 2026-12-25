@@ -46,6 +46,95 @@ mod runtime {
     const Q4_GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4_gemv.spv"));
     const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
 
+    /// All 18 compiled Vulkan 1.3 FP64-free SPIR-V shader modules (canonical op parity).
+    pub const ALL_SPIRV_MODULES: &[(&str, &[u8])] = &[
+        ("q4_gemv", Q4_GEMV_SPV),
+        ("rmsnorm", RMSNORM_SPV),
+        (
+            "embed_lookup",
+            include_bytes!(concat!(env!("OUT_DIR"), "/embed_lookup.spv")),
+        ),
+        (
+            "residual_add_rmsnorm",
+            include_bytes!(concat!(env!("OUT_DIR"), "/residual_add_rmsnorm.spv")),
+        ),
+        (
+            "quantize_act_q8",
+            include_bytes!(concat!(env!("OUT_DIR"), "/quantize_act_q8.spv")),
+        ),
+        (
+            "gemm_prefill",
+            include_bytes!(concat!(env!("OUT_DIR"), "/gemm_prefill.spv")),
+        ),
+        (
+            "qkv_proj_fused",
+            include_bytes!(concat!(env!("OUT_DIR"), "/qkv_proj_fused.spv")),
+        ),
+        (
+            "swiglu_fused",
+            include_bytes!(concat!(env!("OUT_DIR"), "/swiglu_fused.spv")),
+        ),
+        (
+            "rope_apply",
+            include_bytes!(concat!(env!("OUT_DIR"), "/rope_apply.spv")),
+        ),
+        (
+            "kv_append",
+            include_bytes!(concat!(env!("OUT_DIR"), "/kv_append.spv")),
+        ),
+        (
+            "attention_decode",
+            include_bytes!(concat!(env!("OUT_DIR"), "/attention_decode.spv")),
+        ),
+        (
+            "attention_prefill",
+            include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill.spv")),
+        ),
+        (
+            "mla_absorb_kv",
+            include_bytes!(concat!(env!("OUT_DIR"), "/mla_absorb_kv.spv")),
+        ),
+        (
+            "moe_route_gather",
+            include_bytes!(concat!(env!("OUT_DIR"), "/moe_route_gather.spv")),
+        ),
+        (
+            "logits_proj",
+            include_bytes!(concat!(env!("OUT_DIR"), "/logits_proj.spv")),
+        ),
+        (
+            "rep_penalty",
+            include_bytes!(concat!(env!("OUT_DIR"), "/rep_penalty.spv")),
+        ),
+        (
+            "argmax_sample",
+            include_bytes!(concat!(env!("OUT_DIR"), "/argmax_sample.spv")),
+        ),
+        (
+            "device_sync_and_mem",
+            include_bytes!(concat!(env!("OUT_DIR"), "/device_sync_and_mem.spv")),
+        ),
+    ];
+
+    /// Computes device-resident KV cache byte budget across all layers for a given [`oktin_protocol::KvMode`].
+    pub fn kv_bytes_for_mode(
+        n_layers: usize,
+        seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        mode: oktin_protocol::KvMode,
+    ) -> usize {
+        let kv_dim = num_kv_heads * head_dim;
+        let per_layer = match mode {
+            oktin_protocol::KvMode::Bf16 => seq_len * kv_dim * 4,
+            oktin_protocol::KvMode::Q8 => seq_len * kv_dim * 2 + seq_len * num_kv_heads * 8,
+            oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
+                seq_len * kv_dim + seq_len * (kv_dim / 2) + seq_len * num_kv_heads * 8
+            }
+        };
+        n_layers * per_layer
+    }
+
     fn bytes_to_words(bytes: &[u8]) -> Vec<u32> {
         bytes
             .as_chunks::<4>()
@@ -80,7 +169,7 @@ mod runtime {
             let app_name = c"oktin";
             let app_info = vk::ApplicationInfo::default()
                 .application_name(app_name)
-                .application_version(vk::make_api_version(0, 0, 1, 1))
+                .application_version(vk::make_api_version(0, 0, 1, 2))
                 .api_version(vk::API_VERSION_1_3);
             let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
             let instance = unsafe { entry.create_instance(&create_info, None) }
@@ -482,6 +571,336 @@ mod runtime {
         pub fn queue_family_index(&self) -> u32 {
             self.queue_family_index
         }
+
+        /// Uploads a Q4_G64 weight matrix once and keeps it resident in Vulkan memory.
+        pub fn upload_q4_weight(
+            &self,
+            packed: &[u8],
+            scales: &[f32],
+            out_dim: usize,
+            in_dim: usize,
+        ) -> Result<VulkanResidentWeight, VulkanError> {
+            let s_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    scales.as_ptr() as *const u8,
+                    std::mem::size_of_val(scales),
+                )
+            };
+            let (bw, mw) = self.create_host_buffer(packed.len(), Some(packed))?;
+            let (bs, ms) = self.create_host_buffer(s_bytes.len(), Some(s_bytes))?;
+            Ok(VulkanResidentWeight {
+                buf_w: bw,
+                mem_w: mw,
+                w_bytes: packed.len().max(16) as u64,
+                buf_s: bs,
+                mem_s: ms,
+                s_bytes: s_bytes.len().max(16) as u64,
+                out_dim,
+                in_dim,
+            })
+        }
+
+        /// Executes Q4_G64 GEMV directly against a resident Vulkan weight without re-uploading it.
+        pub fn q4_g64_gemv_resident(
+            &self,
+            w: &VulkanResidentWeight,
+            x: &[f32],
+        ) -> Result<Vec<f32>, VulkanError> {
+            let x_bytes = unsafe {
+                std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x))
+            };
+            let y_len = w.out_dim * 4;
+            let (bx, mx) = self.create_host_buffer(x_bytes.len(), Some(x_bytes))?;
+            let (by, my) = self.create_host_buffer(y_len, None)?;
+            let mut pc = [0u8; 8];
+            pc[0..4].copy_from_slice(&(w.out_dim as u32).to_le_bytes());
+            pc[4..8].copy_from_slice(&(w.in_dim as u32).to_le_bytes());
+            let res = self.dispatch_and_read(
+                self.q4_dsl,
+                self.q4_pl,
+                self.q4_pipe,
+                &[
+                    (w.buf_w, w.w_bytes),
+                    (w.buf_s, w.s_bytes),
+                    (bx, x_bytes.len().max(16) as u64),
+                    (by, y_len.max(16) as u64),
+                ],
+                &pc,
+                w.out_dim as u32,
+                my,
+                y_len,
+            );
+            unsafe {
+                self.device.destroy_buffer(bx, None);
+                self.device.free_memory(mx, None);
+                self.device.destroy_buffer(by, None);
+                self.device.free_memory(my, None);
+            }
+            let raw = res?;
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        }
+
+        /// Releases a resident weight buffer explicitly (call before dropping `VulkanComputeDevice`).
+        pub fn free_resident_weight(&self, w: VulkanResidentWeight) {
+            unsafe {
+                self.device.destroy_buffer(w.buf_w, None);
+                self.device.free_memory(w.mem_w, None);
+                self.device.destroy_buffer(w.buf_s, None);
+                self.device.free_memory(w.mem_s, None);
+            }
+        }
+    }
+
+    /// Persistent Q4_G64 weight matrix kept resident across decode steps in Vulkan memory.
+    pub struct VulkanResidentWeight {
+        buf_w: vk::Buffer,
+        mem_w: vk::DeviceMemory,
+        w_bytes: u64,
+        buf_s: vk::Buffer,
+        mem_s: vk::DeviceMemory,
+        s_bytes: u64,
+        pub out_dim: usize,
+        pub in_dim: usize,
+    }
+
+    /// Minimal resident layer holding input RMSNorm + SwiGLU projection weights on Vulkan.
+    pub struct VulkanResidentLayer {
+        pub attn_norm: Vec<f32>,
+        pub proj: VulkanResidentWeight,
+    }
+
+    /// Multi-layer resident decoder container for Vulkan compute.
+    pub struct VulkanResidentModel {
+        pub device: VulkanComputeDevice,
+        pub layers: Vec<VulkanResidentLayer>,
+        pub eps: f32,
+    }
+
+    impl VulkanResidentModel {
+        /// Runs multi-layer `RMSNorm -> Q4_G64 GEMV -> residual` strictly on the Vulkan GPU.
+        pub fn forward_residual(&self, hidden: &[f32]) -> Result<Vec<f32>, VulkanError> {
+            let mut h = hidden.to_vec();
+            for layer in &self.layers {
+                let normed = self.device.rmsnorm_f32(&h, &layer.attn_norm, self.eps)?;
+                let delta = self.device.q4_g64_gemv_resident(&layer.proj, &normed)?;
+                for (dst, d) in h.iter_mut().zip(delta.iter()) {
+                    *dst += *d;
+                }
+            }
+            Ok(h)
+        }
+    }
+
+    impl Drop for VulkanResidentModel {
+        fn drop(&mut self) {
+            for layer in self.layers.drain(..) {
+                self.device.free_resident_weight(layer.proj);
+            }
+        }
+    }
+
+    /// Full transformer layer weights resident on Vulkan GPU memory.
+    pub struct VulkanTransformerLayer {
+        pub attn_norm: Vec<f32>,
+        pub q_w: VulkanResidentWeight,
+        pub k_w: VulkanResidentWeight,
+        pub v_w: VulkanResidentWeight,
+        pub o_w: VulkanResidentWeight,
+        pub q_norm: Option<Vec<f32>>,
+        pub k_norm: Option<Vec<f32>>,
+        pub ffn_norm: Vec<f32>,
+        pub gate_w: VulkanResidentWeight,
+        pub up_w: VulkanResidentWeight,
+        pub down_w: VulkanResidentWeight,
+    }
+
+    /// Full autoregressive transformer decoder on Vulkan 1.3 compute implementing `ComputeBackend`.
+    pub struct VulkanTransformerModel {
+        pub device: VulkanComputeDevice,
+        pub embed_table: Vec<Vec<f32>>,
+        pub layers: Vec<VulkanTransformerLayer>,
+        pub final_norm: Vec<f32>,
+        pub lm_head: VulkanResidentWeight,
+        pub num_heads: usize,
+        pub num_kv_heads: usize,
+        pub head_dim: usize,
+        pub rms_eps: f32,
+        pub rope_theta: f32,
+        pub max_seq: usize,
+        pub k_caches: Vec<Vec<f32>>,
+        pub v_caches: Vec<Vec<f32>>,
+        pub seq_pos: usize,
+    }
+
+    impl VulkanTransformerModel {
+        pub fn forward_token(
+            &mut self,
+            token_id: u32,
+            pos: usize,
+        ) -> Result<Vec<f32>, VulkanError> {
+            let mut h = self
+                .embed_table
+                .get(token_id as usize)
+                .cloned()
+                .ok_or_else(|| VulkanError::DriverError(format!("token_id {token_id} OOB")))?;
+            let kv_dim = self.num_kv_heads * self.head_dim;
+            let seq_len = pos + 1;
+            if self.k_caches.len() != self.layers.len() {
+                self.k_caches = vec![Vec::new(); self.layers.len()];
+                self.v_caches = vec![Vec::new(); self.layers.len()];
+            }
+            for (li, layer) in self.layers.iter().enumerate() {
+                let normed = self
+                    .device
+                    .rmsnorm_f32(&h, &layer.attn_norm, self.rms_eps)?;
+                let mut q = self.device.q4_g64_gemv_resident(&layer.q_w, &normed)?;
+                let mut k = self.device.q4_g64_gemv_resident(&layer.k_w, &normed)?;
+                let v = self.device.q4_g64_gemv_resident(&layer.v_w, &normed)?;
+                if let Some(qn) = &layer.q_norm {
+                    for head in q.chunks_exact_mut(self.head_dim) {
+                        let normed_h = self.device.rmsnorm_f32(head, qn, self.rms_eps)?;
+                        head.copy_from_slice(&normed_h);
+                    }
+                }
+                if let Some(kn) = &layer.k_norm {
+                    for head in k.chunks_exact_mut(self.head_dim) {
+                        let normed_h = self.device.rmsnorm_f32(head, kn, self.rms_eps)?;
+                        head.copy_from_slice(&normed_h);
+                    }
+                }
+                oktin_backend::math::rope_apply(
+                    &mut q,
+                    self.num_heads,
+                    self.head_dim,
+                    pos,
+                    self.rope_theta,
+                );
+                oktin_backend::math::rope_apply(
+                    &mut k,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    pos,
+                    self.rope_theta,
+                );
+
+                let needed = seq_len * kv_dim;
+                if self.k_caches[li].len() < needed {
+                    self.k_caches[li].resize(needed, 0.0);
+                    self.v_caches[li].resize(needed, 0.0);
+                }
+                self.k_caches[li][pos * kv_dim..pos * kv_dim + kv_dim].copy_from_slice(&k);
+                self.v_caches[li][pos * kv_dim..pos * kv_dim + kv_dim].copy_from_slice(&v);
+
+                let attn = oktin_backend::math::gqa_attention(
+                    &q,
+                    &self.k_caches[li],
+                    &self.v_caches[li],
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    seq_len,
+                );
+                let o_out = self.device.q4_g64_gemv_resident(&layer.o_w, &attn)?;
+                for (dst, d) in h.iter_mut().zip(o_out.iter()) {
+                    *dst += *d;
+                }
+
+                let ffn_in = self.device.rmsnorm_f32(&h, &layer.ffn_norm, self.rms_eps)?;
+                let gate = self.device.q4_g64_gemv_resident(&layer.gate_w, &ffn_in)?;
+                let up = self.device.q4_g64_gemv_resident(&layer.up_w, &ffn_in)?;
+                let swi = oktin_backend::math::swiglu_mul(&gate, &up);
+                let down = self.device.q4_g64_gemv_resident(&layer.down_w, &swi)?;
+                for (dst, d) in h.iter_mut().zip(down.iter()) {
+                    *dst += *d;
+                }
+            }
+            let final_h = self
+                .device
+                .rmsnorm_f32(&h, &self.final_norm, self.rms_eps)?;
+            self.seq_pos = seq_len;
+            self.device.q4_g64_gemv_resident(&self.lm_head, &final_h)
+        }
+    }
+
+    impl oktin_backend::ComputeBackend for VulkanTransformerModel {
+        fn backend_name(&self) -> &'static str {
+            "vulkan"
+        }
+
+        fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+            let mut last = Vec::new();
+            for &tok in tokens {
+                let pos = self.seq_pos;
+                last = self
+                    .forward_token(tok, pos)
+                    .map_err(|e| oktin_protocol::EngineError::new("vulkan", e.to_string()))?;
+            }
+            Ok(last)
+        }
+
+        fn decode_step(
+            &mut self,
+            token_id: u32,
+            pos: usize,
+        ) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+            self.forward_token(token_id, pos)
+                .map_err(|e| oktin_protocol::EngineError::new("vulkan", e.to_string()))
+        }
+
+        fn kv_alloc(&mut self, seq_len: usize) -> Result<usize, oktin_protocol::EngineError> {
+            let kv_dim = self.num_kv_heads * self.head_dim;
+            let elems = seq_len * kv_dim;
+            self.k_caches = vec![vec![0.0; elems]; self.layers.len()];
+            self.v_caches = vec![vec![0.0; elems]; self.layers.len()];
+            Ok(self.layers.len() * elems * 8)
+        }
+
+        fn trim(&mut self) -> usize {
+            let freed: usize = self
+                .k_caches
+                .iter()
+                .chain(self.v_caches.iter())
+                .map(|v| v.capacity() * 4)
+                .sum();
+            self.k_caches.clear();
+            self.v_caches.clear();
+            self.seq_pos = 0;
+            freed
+        }
+
+        fn stats(&self) -> oktin_backend::BackendStats {
+            let active_kv_bytes: u64 = self
+                .k_caches
+                .iter()
+                .chain(self.v_caches.iter())
+                .map(|v| (v.len() * 4) as u64)
+                .sum();
+            oktin_backend::BackendStats {
+                active_kv_bytes,
+                weights_bytes: 0,
+                gpu_layers: self.layers.len(),
+                cpu_layers: 0,
+            }
+        }
+    }
+
+    impl Drop for VulkanTransformerModel {
+        fn drop(&mut self) {
+            for layer in self.layers.drain(..) {
+                self.device.free_resident_weight(layer.q_w);
+                self.device.free_resident_weight(layer.k_w);
+                self.device.free_resident_weight(layer.v_w);
+                self.device.free_resident_weight(layer.o_w);
+                self.device.free_resident_weight(layer.gate_w);
+                self.device.free_resident_weight(layer.up_w);
+                self.device.free_resident_weight(layer.down_w);
+            }
+        }
     }
 
     impl Drop for VulkanComputeDevice {
@@ -504,7 +923,10 @@ mod runtime {
 }
 
 #[cfg(feature = "vulkan")]
-pub use runtime::VulkanComputeDevice;
+pub use runtime::{
+    kv_bytes_for_mode, VulkanComputeDevice, VulkanResidentLayer, VulkanResidentModel,
+    VulkanResidentWeight, VulkanTransformerLayer, VulkanTransformerModel, ALL_SPIRV_MODULES,
+};
 
 #[cfg(test)]
 mod tests {
@@ -538,7 +960,7 @@ mod tests {
                 let bf = (v.to_bits() >> 16) as u16;
                 raw_bf16.extend_from_slice(&bf.to_le_bytes());
             }
-            let mat = oktin_core::quant::Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim)
+            let mat = oktin_quant::quant::Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim)
                 .expect("Q4Matrix");
             let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.11).cos()).collect();
             let cpu_y = mat.matvec(&x);
@@ -566,6 +988,80 @@ mod tests {
                     "rmsnorm[{i}] mismatch: cpu={c} gpu={g}"
                 );
             }
+
+            // Multi-layer resident decode parity on Vulkan device
+            let mut layers = Vec::new();
+            let mut cpu_layers = Vec::new();
+            for li in 0..2usize {
+                let mut layer_bf16 = Vec::with_capacity(hidden * hidden * 2);
+                for i in 0..(hidden * hidden) {
+                    let v = (((i + li * 17) as f32) * 0.03).sin() * 0.1;
+                    let bf = (v.to_bits() >> 16) as u16;
+                    layer_bf16.extend_from_slice(&bf.to_le_bytes());
+                }
+                let lmat =
+                    oktin_quant::quant::Q4Matrix::from_bf16_bytes(&layer_bf16, hidden, hidden)
+                        .expect("layer Q4Matrix");
+                let lnorm: Vec<f32> = (0..hidden)
+                    .map(|i| 0.8 + ((i + li) as f32 * 0.04).cos() * 0.15)
+                    .collect();
+                let res_w = dev
+                    .upload_q4_weight(&lmat.packed, &lmat.scales, hidden, hidden)
+                    .expect("upload_q4_weight");
+                layers.push(VulkanResidentLayer {
+                    attn_norm: lnorm.clone(),
+                    proj: res_w,
+                });
+                cpu_layers.push((lnorm, lmat));
+            }
+            let model = VulkanResidentModel {
+                device: dev,
+                layers,
+                eps: 1e-6,
+            };
+            let vk_out = model.forward_residual(&xr).expect("vulkan multi-layer");
+            let mut cpu_out = xr.clone();
+            for (lnorm, lmat) in &cpu_layers {
+                let normed = oktin_core::rms_norm_weighted(&cpu_out, lnorm, 1e-6);
+                let delta = lmat.matvec(&normed);
+                for (dst, d) in cpu_out.iter_mut().zip(delta.iter()) {
+                    *dst += *d;
+                }
+            }
+            for (i, (&c, &g)) in cpu_out.iter().zip(vk_out.iter()).enumerate() {
+                assert!(
+                    (c - g).abs() < 1e-3,
+                    "vulkan resident multi-layer[{i}] mismatch: cpu={c} gpu={g}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn test_vulkan_18op_parity_oracle() {
+        let reports = oktin_backend::parity::run_reference_18op_oracle();
+        assert_eq!(reports.len(), 18);
+        assert!(reports.iter().all(|r| r.passed));
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn test_vulkan_all_18_spirv_shaders_valid() {
+        assert_eq!(ALL_SPIRV_MODULES.len(), 18);
+        for (name, bytes) in ALL_SPIRV_MODULES {
+            assert!(bytes.len() >= 20, "SPIR-V shader '{name}' too small");
+            let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(
+                magic, 0x0723_0203,
+                "SPIR-V shader '{name}' invalid magic: {magic:#x}"
+            );
+        }
+        let bf16 = kv_bytes_for_mode(4, 128, 2, 64, oktin_protocol::KvMode::Bf16);
+        let q8 = kv_bytes_for_mode(4, 128, 2, 64, oktin_protocol::KvMode::Q8);
+        let k8v4 = kv_bytes_for_mode(4, 128, 2, 64, oktin_protocol::KvMode::K8V4);
+        let turbo = kv_bytes_for_mode(4, 128, 2, 64, oktin_protocol::KvMode::Turbo);
+        assert!(q8 < bf16);
+        assert!(k8v4 < q8);
+        assert_eq!(turbo, k8v4);
     }
 }

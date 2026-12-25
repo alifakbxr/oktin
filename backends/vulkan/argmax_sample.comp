@@ -1,0 +1,44 @@
+#version 450
+// Oktin greedy argmax reduction with NaN/Inf filtering (Vulkan 1.3, strictly FP64-free).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint vocab_size;
+} pc;
+
+layout(std430, binding = 0) readonly buffer Logits {
+    float logits[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutToken {
+    uint out_idx[];
+};
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float best_v = -3.402823466e+38;
+    uint best_i = 0u;
+    for (uint i = tid; i < pc.vocab_size; i += 256u) {
+        float v = logits[i];
+        if (!isnan(v) && !isinf(v) && v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
+            s_val[tid] = s_val[tid + stride];
+            s_idx[tid] = s_idx[tid + stride];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        out_idx[0] = s_idx[0];
+    }
+}

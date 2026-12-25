@@ -1,6 +1,6 @@
 #[cfg(feature = "cuda")]
 use oktin_cuda::resident::{
-    CpuLayer, DeviceBuf, DeviceWeight, ResidentConfig, ResidentCudaEngine, ResidentLayerWeights,
+    DeviceBuf, DeviceWeight, ResidentConfig, ResidentCudaEngine, ResidentLayerWeights,
 };
 #[cfg(feature = "cuda")]
 use oktin_loader::{AdviceHint, ModelFormatLoader, TensorDtype};
@@ -81,7 +81,7 @@ pub fn load_resident_cuda(
         max_seq,
         use_q4,
         gpu_layer_limit,
-        oktin_cuda::resident::KvQuantMode::Bf16,
+        oktin_protocol::KvMode::Bf16,
     )
 }
 
@@ -91,7 +91,7 @@ pub fn load_resident_cuda_with_kv_quant(
     max_seq: usize,
     use_q4: bool,
     gpu_layer_limit: Option<usize>,
-    kv_quant: oktin_cuda::resident::KvQuantMode,
+    kv_quant: oktin_protocol::KvMode,
 ) -> Result<ResidentCudaEngine, String> {
     load_resident_cuda_with_options(loader, max_seq, use_q4, gpu_layer_limit, kv_quant, None)
 }
@@ -102,7 +102,7 @@ pub fn load_resident_cuda_with_options(
     max_seq: usize,
     use_q4: bool,
     gpu_layer_limit: Option<usize>,
-    kv_quant: oktin_cuda::resident::KvQuantMode,
+    kv_quant: oktin_protocol::KvMode,
     cache_tag: Option<&str>,
 ) -> Result<ResidentCudaEngine, String> {
     use oktin_loader::q4_cache::{
@@ -119,8 +119,13 @@ pub fn load_resident_cuda_with_options(
         compute_fingerprint(&keyed, total_tensor_bytes, entries.len() as u32)
     });
     let cache_path = cache_fp.map(|fp| default_q4_cache_dir().join(format!("{fp:016x}.oktin")));
+    let verify_cache = std::env::var("OKTIN_VERIFY_CACHE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let q4_cache = match (cache_fp, cache_path.as_ref()) {
-        (Some(fp), Some(path)) if path.is_file() => Q4CacheMmap::open(path, fp).ok(),
+        (Some(fp), Some(path)) if path.is_file() => {
+            Q4CacheMmap::open_with_options(path, fp, verify_cache).ok()
+        }
         _ => None,
     };
     struct CachedQ4Tensor {
@@ -274,7 +279,7 @@ pub fn load_resident_cuda_with_options(
 
     let mut cpu_layers = Vec::with_capacity(n_layers.saturating_sub(gpu_layers));
     for l in gpu_layers..n_layers {
-        cpu_layers.push(CpuLayer::load(loader, l, use_q4)?);
+        cpu_layers.push(oktin_core::cpu_engine::CpuLayer::load(loader, l, use_q4)?);
     }
 
     let cfg = ResidentConfig {
@@ -311,7 +316,7 @@ pub fn load_resident_cuda_with_options(
     }
 
     let mut engine = ResidentCudaEngine::new_with_kv_quant(
-        cfg,
+        cfg.clone(),
         embed_w,
         final_norm_w,
         lm_head_w,
@@ -320,7 +325,25 @@ pub fn load_resident_cuda_with_options(
     )
     .map_err(|e| format!("ResidentCudaEngine init failed: {e}"))?;
     if !cpu_layers.is_empty() {
-        engine.set_cpu_layers(cpu_layers);
+        let cpu_cfg = oktin_core::cpu_engine::CpuModelConfig {
+            hidden: cfg.hidden,
+            q_dim: cfg.q_dim,
+            kv_dim: cfg.kv_dim,
+            inter_dim: cfg.inter_dim,
+            vocab: cfg.vocab,
+            num_heads: cfg.num_heads,
+            num_kv_heads: cfg.num_kv_heads,
+            head_dim: cfg.head_dim,
+            rms_eps: cfg.rms_eps,
+            rope_theta: cfg.rope_theta,
+            max_seq: cfg.max_seq,
+        };
+        let rope = oktin_core::cpu_engine::Rope::new(cfg.head_dim, cfg.rope_theta);
+        engine.set_cpu_overflow(Box::new(oktin_core::cpu_engine::CpuOverflowRunner {
+            layers: cpu_layers,
+            cfg: cpu_cfg,
+            rope,
+        }));
     }
     let _ = engine.warmup_graphs();
     Ok(engine)

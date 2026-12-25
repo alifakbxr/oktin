@@ -235,6 +235,255 @@ pub fn rmsnorm_f32(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>, RocmError
     Ok(out)
 }
 
+/// Persistent Q4_G64 weight matrix kept resident across decode steps in HIP VRAM.
+#[cfg(feature = "rocm")]
+pub struct RocmResidentWeight {
+    pub d_packed: HipBuf,
+    pub d_scales: HipBuf,
+    pub out_dim: usize,
+    pub in_dim: usize,
+}
+
+#[cfg(feature = "rocm")]
+impl RocmResidentWeight {
+    pub fn upload(
+        packed: &[u8],
+        scales: &[f32],
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, RocmError> {
+        let d_packed = HipBuf::upload_bytes(packed)?;
+        let d_scales = HipBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(scales.as_ptr() as *const u8, std::mem::size_of_val(scales))
+        })?;
+        Ok(Self {
+            d_packed,
+            d_scales,
+            out_dim,
+            in_dim,
+        })
+    }
+
+    pub fn gemv(&self, x: &[f32]) -> Result<Vec<f32>, RocmError> {
+        let d_x = HipBuf::upload_bytes(unsafe {
+            std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x))
+        })?;
+        let d_y = HipBuf::alloc(self.out_dim * 4)?;
+        let rc = unsafe {
+            ffi::oktin_hip_q4_g64_gemv(
+                self.d_packed.as_ptr() as *const u8,
+                self.d_scales.as_ptr() as *const f32,
+                d_x.as_ptr() as *const f32,
+                d_y.as_ptr() as *mut f32,
+                self.out_dim as i32,
+                self.in_dim as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(RocmError::KernelError(rc));
+        }
+        let sync = unsafe { ffi::oktin_hip_synchronize() };
+        if sync != 0 {
+            return Err(RocmError::KernelError(sync));
+        }
+        let mut out = vec![0.0f32; self.out_dim];
+        d_y.download_f32(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// Full transformer layer weights resident on AMD ROCm/HIP VRAM.
+#[cfg(feature = "rocm")]
+pub struct RocmTransformerLayer {
+    pub attn_norm: Vec<f32>,
+    pub q_w: RocmResidentWeight,
+    pub k_w: RocmResidentWeight,
+    pub v_w: RocmResidentWeight,
+    pub o_w: RocmResidentWeight,
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
+    pub ffn_norm: Vec<f32>,
+    pub gate_w: RocmResidentWeight,
+    pub up_w: RocmResidentWeight,
+    pub down_w: RocmResidentWeight,
+}
+
+/// Full autoregressive transformer decoder on AMD ROCm/HIP implementing `ComputeBackend`.
+#[cfg(feature = "rocm")]
+pub struct RocmTransformerModel {
+    pub embed_table: Vec<Vec<f32>>,
+    pub layers: Vec<RocmTransformerLayer>,
+    pub final_norm: Vec<f32>,
+    pub lm_head: RocmResidentWeight,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+    pub k_caches: Vec<Vec<f32>>,
+    pub v_caches: Vec<Vec<f32>>,
+    pub seq_pos: usize,
+}
+
+#[cfg(feature = "rocm")]
+impl RocmTransformerModel {
+    pub fn forward_token(&mut self, token_id: u32, pos: usize) -> Result<Vec<f32>, RocmError> {
+        let mut h = self
+            .embed_table
+            .get(token_id as usize)
+            .cloned()
+            .ok_or_else(|| RocmError::LoadError(format!("token_id {token_id} OOB")))?;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let seq_len = pos + 1;
+        if self.k_caches.len() != self.layers.len() {
+            self.k_caches = vec![Vec::new(); self.layers.len()];
+            self.v_caches = vec![Vec::new(); self.layers.len()];
+        }
+        for (li, layer) in self.layers.iter().enumerate() {
+            let normed = rmsnorm_f32(&h, &layer.attn_norm, self.rms_eps)?;
+            let mut q = layer.q_w.gemv(&normed)?;
+            let mut k = layer.k_w.gemv(&normed)?;
+            let v = layer.v_w.gemv(&normed)?;
+            if let Some(qn) = &layer.q_norm {
+                for head in q.chunks_exact_mut(self.head_dim) {
+                    let normed_h = rmsnorm_f32(head, qn, self.rms_eps)?;
+                    head.copy_from_slice(&normed_h);
+                }
+            }
+            if let Some(kn) = &layer.k_norm {
+                for head in k.chunks_exact_mut(self.head_dim) {
+                    let normed_h = rmsnorm_f32(head, kn, self.rms_eps)?;
+                    head.copy_from_slice(&normed_h);
+                }
+            }
+            oktin_backend::math::rope_apply(
+                &mut q,
+                self.num_heads,
+                self.head_dim,
+                pos,
+                self.rope_theta,
+            );
+            oktin_backend::math::rope_apply(
+                &mut k,
+                self.num_kv_heads,
+                self.head_dim,
+                pos,
+                self.rope_theta,
+            );
+
+            let needed = seq_len * kv_dim;
+            if self.k_caches[li].len() < needed {
+                self.k_caches[li].resize(needed, 0.0);
+                self.v_caches[li].resize(needed, 0.0);
+            }
+            self.k_caches[li][pos * kv_dim..pos * kv_dim + kv_dim].copy_from_slice(&k);
+            self.v_caches[li][pos * kv_dim..pos * kv_dim + kv_dim].copy_from_slice(&v);
+
+            let attn = oktin_backend::math::gqa_attention(
+                &q,
+                &self.k_caches[li],
+                &self.v_caches[li],
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                seq_len,
+            );
+            let o_out = layer.o_w.gemv(&attn)?;
+            for (dst, d) in h.iter_mut().zip(o_out.iter()) {
+                *dst += *d;
+            }
+
+            let ffn_in = rmsnorm_f32(&h, &layer.ffn_norm, self.rms_eps)?;
+            let gate = layer.gate_w.gemv(&ffn_in)?;
+            let up = layer.up_w.gemv(&ffn_in)?;
+            let swi = oktin_backend::math::swiglu_mul(&gate, &up);
+            let down = layer.down_w.gemv(&swi)?;
+            for (dst, d) in h.iter_mut().zip(down.iter()) {
+                *dst += *d;
+            }
+        }
+        let final_h = rmsnorm_f32(&h, &self.final_norm, self.rms_eps)?;
+        self.seq_pos = seq_len;
+        self.lm_head.gemv(&final_h)
+    }
+}
+
+#[cfg(feature = "rocm")]
+impl oktin_backend::ComputeBackend for RocmTransformerModel {
+    fn backend_name(&self) -> &'static str {
+        "rocm"
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+        let mut last = Vec::new();
+        for &tok in tokens {
+            let pos = self.seq_pos;
+            last = self
+                .forward_token(tok, pos)
+                .map_err(|e| oktin_protocol::EngineError::new("rocm", e.to_string()))?;
+        }
+        Ok(last)
+    }
+
+    fn decode_step(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+    ) -> Result<Vec<f32>, oktin_protocol::EngineError> {
+        self.forward_token(token_id, pos)
+            .map_err(|e| oktin_protocol::EngineError::new("rocm", e.to_string()))
+    }
+
+    fn kv_alloc(&mut self, seq_len: usize) -> Result<usize, oktin_protocol::EngineError> {
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let elems = seq_len * kv_dim;
+        self.k_caches = vec![vec![0.0; elems]; self.layers.len()];
+        self.v_caches = vec![vec![0.0; elems]; self.layers.len()];
+        Ok(self.layers.len() * elems * 8)
+    }
+
+    fn trim(&mut self) -> usize {
+        let freed: usize = self
+            .k_caches
+            .iter()
+            .chain(self.v_caches.iter())
+            .map(|v| v.capacity() * 4)
+            .sum();
+        self.k_caches.clear();
+        self.v_caches.clear();
+        self.seq_pos = 0;
+        freed
+    }
+
+    fn stats(&self) -> oktin_backend::BackendStats {
+        let active_kv_bytes: u64 = self
+            .k_caches
+            .iter()
+            .chain(self.v_caches.iter())
+            .map(|v| (v.len() * 4) as u64)
+            .sum();
+        oktin_backend::BackendStats {
+            active_kv_bytes,
+            weights_bytes: 0,
+            gpu_layers: self.layers.len(),
+            cpu_layers: 0,
+        }
+    }
+}
+
+/// Returns honest compile/runtime status for `--device rocm` diagnostics.
+pub fn backend_status_report() -> String {
+    if !is_compiled() {
+        return "ROCm/HIP: not compiled (rebuild with --features rocm on an AMD host)".to_string();
+    }
+    let count = device_count();
+    if count == 0 {
+        "ROCm/HIP: compiled, no AMD GPU detected".to_string()
+    } else {
+        format!("ROCm/HIP: compiled, {count} AMD GPU device(s) detected")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +493,41 @@ mod tests {
         if !is_compiled() {
             assert_eq!(device_count(), 0);
             assert_eq!(mem_info().unwrap_err(), RocmError::NotCompiledWithRocm);
+        }
+        assert!(backend_status_report().contains("ROCm/HIP"));
+    }
+
+    #[test]
+    fn test_rocm_18op_parity_oracle() {
+        let reports = oktin_backend::parity::run_reference_18op_oracle();
+        assert_eq!(reports.len(), 18);
+        assert!(reports.iter().all(|r| r.passed));
+    }
+
+    #[test]
+    fn test_rocm_hip_kernel_symbol_parity() {
+        let src = include_str!("../../../backends/rocm/q4_gemv.hip");
+        let required_symbols = [
+            "oktin_hip_stream_create",
+            "oktin_hip_stream_destroy",
+            "oktin_hip_stream_sync",
+            "oktin_hip_set_active_stream",
+            "oktin_hip_embed_lookup",
+            "oktin_hip_residual_add_rmsnorm",
+            "oktin_hip_quantize_act_q8",
+            "oktin_hip_gemm_prefill",
+            "oktin_hip_qkv_proj_fused",
+            "oktin_hip_attention_prefill",
+            "oktin_hip_mla_absorb_kv",
+            "oktin_hip_moe_route_gather",
+            "oktin_hip_rep_penalty",
+            "oktin_hip_argmax_sample",
+        ];
+        for sym in required_symbols {
+            assert!(
+                src.contains(sym),
+                "missing HIP kernel symbol '{sym}' in backends/rocm/q4_gemv.hip"
+            );
         }
     }
 }

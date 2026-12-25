@@ -1,0 +1,40 @@
+#version 450
+// Oktin symmetric per-group (G=64) Q8 activation quantizer (Vulkan 1.3, strictly FP64-free).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InputF32 {
+    float x[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutQ8 {
+    int out_q[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutScales {
+    float out_scales[];
+};
+
+shared float s_max[64];
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint idx = g * 64u + lane;
+    float v = (idx < pc.n) ? x[idx] : 0.0;
+    s_max[lane] = abs(v);
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) s_max[lane] = max(s_max[lane], s_max[lane + stride]);
+        barrier();
+    }
+    float scale = (s_max[0] > 0.0) ? (s_max[0] / 127.0) : 1.0;
+    if (lane == 0u) out_scales[g] = scale;
+    if (idx < pc.n) {
+        int q = int(clamp(round(v / scale), -127.0, 127.0));
+        out_q[idx] = q;
+    }
+}

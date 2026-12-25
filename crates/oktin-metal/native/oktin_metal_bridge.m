@@ -58,6 +58,21 @@ uint64_t oktin_metal_recommended_working_set_bytes(void) {
     }
 }
 
+int oktin_metal_has_unified_memory(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = g_device != nil ? g_device : MTLCreateSystemDefaultDevice();
+        if (dev == nil) return 0;
+        return [dev hasUnifiedMemory] ? 1 : 0;
+    }
+}
+
+static MTLResourceOptions oktin_metal_preferred_options(void) {
+    if (g_device != nil && [g_device hasUnifiedMemory]) {
+        return MTLResourceStorageModeShared;
+    }
+    return MTLResourceStorageModeManaged;
+}
+
 int oktin_metal_q4_g64_gemv(
     const uint8_t* weight_q4,
     const float* scales,
@@ -73,10 +88,11 @@ int oktin_metal_q4_g64_gemv(
         size_t x_bytes = (size_t)in_dim * sizeof(float);
         size_t y_bytes = (size_t)out_dim * sizeof(float);
 
-        id<MTLBuffer> buf_w = [g_device newBufferWithBytes:weight_q4 length:w_bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_s = [g_device newBufferWithBytes:scales length:s_bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_x = [g_device newBufferWithBytes:x length:x_bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_y = [g_device newBufferWithLength:y_bytes options:MTLResourceStorageModeShared];
+        MTLResourceOptions opts = oktin_metal_preferred_options();
+        id<MTLBuffer> buf_w = [g_device newBufferWithBytes:weight_q4 length:w_bytes options:opts];
+        id<MTLBuffer> buf_s = [g_device newBufferWithBytes:scales length:s_bytes options:opts];
+        id<MTLBuffer> buf_x = [g_device newBufferWithBytes:x length:x_bytes options:opts];
+        id<MTLBuffer> buf_y = [g_device newBufferWithLength:y_bytes options:opts];
         if (!buf_w || !buf_s || !buf_x || !buf_y) return -2;
 
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
@@ -108,9 +124,10 @@ int oktin_metal_rmsnorm_f32(
     @autoreleasepool {
         if (g_device == nil || g_rmsnorm == nil || hidden == 0) return -1;
         size_t bytes = (size_t)hidden * sizeof(float);
-        id<MTLBuffer> buf_x = [g_device newBufferWithBytes:x length:bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_w = [g_device newBufferWithBytes:w length:bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_y = [g_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        MTLResourceOptions opts = oktin_metal_preferred_options();
+        id<MTLBuffer> buf_x = [g_device newBufferWithBytes:x length:bytes options:opts];
+        id<MTLBuffer> buf_w = [g_device newBufferWithBytes:w length:bytes options:opts];
+        id<MTLBuffer> buf_y = [g_device newBufferWithLength:bytes options:opts];
         if (!buf_x || !buf_w || !buf_y) return -2;
 
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];

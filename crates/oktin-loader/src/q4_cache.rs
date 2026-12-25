@@ -8,8 +8,32 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 pub const Q4_CACHE_MAGIC: [u8; 8] = *b"OKTQ4C01";
-pub const Q4_CACHE_VERSION: u32 = 1;
-pub const Q4_CACHE_HEADER_SIZE: usize = 32;
+pub const Q4_CACHE_VERSION_V1: u32 = 1;
+pub const Q4_CACHE_VERSION: u32 = 2;
+pub const Q4_CACHE_HEADER_SIZE_V1: usize = 32;
+pub const Q4_CACHE_HEADER_SIZE: usize = 48;
+
+/// Quantization and evaluation provenance persisted inside `.oktin` v2 cache headers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Q4CacheMetadata {
+    pub hadamard_block: u16,
+    pub inverse_folded: bool,
+    pub quant_recipe_version: u16,
+    pub kl_mean: f32,
+    pub ppl_delta: f32,
+}
+
+impl Default for Q4CacheMetadata {
+    fn default() -> Self {
+        Self {
+            hadamard_block: 0,
+            inverse_folded: false,
+            quant_recipe_version: 1,
+            kl_mean: 0.0,
+            ppl_delta: 0.0,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Q4CacheEntry<'a> {
@@ -21,113 +45,200 @@ pub struct Q4CacheEntry<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct EntrySpan {
-    out_dim: usize,
-    in_dim: usize,
-    q4_offset: usize,
-    q4_len: usize,
-    scales_offset: usize,
-    scales_len: usize,
+pub struct EntrySpan {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub q4_offset: usize,
+    pub q4_len: usize,
+    pub scales_offset: usize,
+    pub scales_len: usize,
 }
 
 pub struct Q4CacheMmap {
     mmap: Mmap,
     entries: HashMap<String, EntrySpan>,
+    metadata: Q4CacheMetadata,
+    version: u32,
 }
 
-impl Q4CacheMmap {
-    pub fn open(path: &Path, expected_fingerprint: u64) -> io::Result<Self> {
-        let file = File::open(path)?;
-        // SAFETY: Cache files are written atomically via temp file + rename and never mutated in place.
-        let mmap = unsafe { Mmap::map(&file)? };
-        if mmap.len() < Q4_CACHE_HEADER_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Q4 cache file is truncated",
-            ));
+/// Validates and parses an in-memory `.oktin` cache buffer (v1 or v2).
+/// By default (`parse_q4_cache_bytes`), uses lazy-open: validates magic, version,
+/// source fingerprint, and all entry bounds without scanning the entire payload with
+/// scalar FNV-1a (which would force full-file page faults before layer 0 runs).
+/// Use `parse_q4_cache_bytes_with_options(..., true)` for opt-in full checksum verification.
+pub fn parse_q4_cache_bytes(
+    buf: &[u8],
+    expected_fingerprint: u64,
+) -> io::Result<(u32, Q4CacheMetadata, HashMap<String, EntrySpan>)> {
+    parse_q4_cache_bytes_with_options(buf, expected_fingerprint, false)
+}
+
+/// Validates and parses an in-memory `.oktin` cache buffer with optional full-payload
+/// FNV-1a checksum verification.
+pub fn parse_q4_cache_bytes_with_options(
+    buf: &[u8],
+    expected_fingerprint: u64,
+    verify_checksum: bool,
+) -> io::Result<(u32, Q4CacheMetadata, HashMap<String, EntrySpan>)> {
+    if buf.len() < Q4_CACHE_HEADER_SIZE_V1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Q4 cache file is truncated",
+        ));
+    }
+    if buf[0..8] != Q4_CACHE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Q4 cache magic",
+        ));
+    }
+    let version = read_u32_at(buf, 8)?;
+    let (header_size, metadata) = match version {
+        Q4_CACHE_VERSION_V1 => (Q4_CACHE_HEADER_SIZE_V1, Q4CacheMetadata::default()),
+        Q4_CACHE_VERSION => {
+            if buf.len() < Q4_CACHE_HEADER_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Truncated v2 Q4 cache header",
+                ));
+            }
+            let hadamard_block = read_u16_at(buf, 32)?;
+            let inverse_folded = buf[34] != 0;
+            let quant_recipe_version = read_u16_at(buf, 36)?;
+            let kl_mean = f32::from_bits(read_u32_at(buf, 40)?);
+            let ppl_delta = f32::from_bits(read_u32_at(buf, 44)?);
+            (
+                Q4_CACHE_HEADER_SIZE,
+                Q4CacheMetadata {
+                    hadamard_block,
+                    inverse_folded,
+                    quant_recipe_version,
+                    kl_mean,
+                    ppl_delta,
+                },
+            )
         }
-        if mmap[0..8] != Q4_CACHE_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid Q4 cache magic",
-            ));
-        }
-        let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
-        if version != Q4_CACHE_VERSION {
+        _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unsupported Q4 cache version: {version}"),
             ));
         }
-        let count = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
-        let fp = u64::from_le_bytes(mmap[16..24].try_into().unwrap());
-        if fp != expected_fingerprint {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Q4 cache source fingerprint mismatch",
-            ));
-        }
-        let expected_sum = u64::from_le_bytes(mmap[24..32].try_into().unwrap());
-        let actual_sum = fnv1a_64(&mmap[Q4_CACHE_HEADER_SIZE..]);
+    };
+    let count = read_u32_at(buf, 12)? as usize;
+    let fp = read_u64_at(buf, 16)?;
+    if fp != expected_fingerprint {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Q4 cache source fingerprint mismatch",
+        ));
+    }
+    let expected_sum = read_u64_at(buf, 24)?;
+    if verify_checksum {
+        let actual_sum = fnv1a_64(&buf[header_size..]);
         if actual_sum != expected_sum {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Q4 cache checksum mismatch",
             ));
         }
+    }
 
-        let mut entries = HashMap::with_capacity(count);
-        let mut cursor = Q4_CACHE_HEADER_SIZE;
-        let buf = &mmap[..];
+    // Cap preallocation to prevent OOM from crafted header counts.
+    let max_possible = (buf.len().saturating_sub(header_size)) / 36;
+    if count > max_possible {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Q4 cache entry count exceeds payload bounds",
+        ));
+    }
+    let mut entries = HashMap::with_capacity(count);
+    let mut cursor = header_size;
 
-        for _ in 0..count {
-            let name_len = read_u32(buf, &mut cursor)? as usize;
-            if cursor + name_len > buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Truncated cache entry name",
-                ));
-            }
-            let name = std::str::from_utf8(&buf[cursor..cursor + name_len])
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 name"))?
-                .to_string();
-            cursor += name_len;
+    for _ in 0..count {
+        let name_len = read_u32(buf, &mut cursor)? as usize;
+        let name_end = cursor
+            .checked_add(name_len)
+            .filter(|&end| end <= buf.len())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Truncated cache entry name")
+            })?;
+        let name = std::str::from_utf8(&buf[cursor..name_end])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 name"))?
+            .to_string();
+        cursor = name_end;
 
-            let out_dim = read_u64(buf, &mut cursor)? as usize;
-            let in_dim = read_u64(buf, &mut cursor)? as usize;
-            let q4_len = read_u64(buf, &mut cursor)? as usize;
-            let scales_len = read_u64(buf, &mut cursor)? as usize;
+        let out_dim = read_u64(buf, &mut cursor)? as usize;
+        let in_dim = read_u64(buf, &mut cursor)? as usize;
+        let q4_len = read_u64(buf, &mut cursor)? as usize;
+        let scales_len = read_u64(buf, &mut cursor)? as usize;
 
-            let q4_offset = cursor;
-            cursor = cursor
-                .checked_add(q4_len)
-                .filter(|&end| end <= buf.len())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "Truncated Q4 payload")
-                })?;
+        let q4_offset = cursor;
+        cursor = cursor
+            .checked_add(q4_len)
+            .filter(|&end| end <= buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Truncated Q4 payload"))?;
 
-            let scales_offset = cursor;
-            cursor = cursor
-                .checked_add(scales_len)
-                .filter(|&end| end <= buf.len())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "Truncated scales payload")
-                })?;
+        let scales_offset = cursor;
+        cursor = cursor
+            .checked_add(scales_len)
+            .filter(|&end| end <= buf.len())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Truncated scales payload")
+            })?;
 
-            entries.insert(
-                name,
-                EntrySpan {
-                    out_dim,
-                    in_dim,
-                    q4_offset,
-                    q4_len,
-                    scales_offset,
-                    scales_len,
-                },
-            );
-        }
+        entries.insert(
+            name,
+            EntrySpan {
+                out_dim,
+                in_dim,
+                q4_offset,
+                q4_len,
+                scales_offset,
+                scales_len,
+            },
+        );
+    }
 
-        Ok(Self { mmap, entries })
+    Ok((version, metadata, entries))
+}
+
+impl Q4CacheMmap {
+    /// Opens `.oktin` cache with lazy mmap (validates header, fingerprint, and entry bounds
+    /// without eagerly faulting the entire payload).
+    pub fn open(path: &Path, expected_fingerprint: u64) -> io::Result<Self> {
+        Self::open_with_options(path, expected_fingerprint, false)
+    }
+
+    /// Opens `.oktin` cache and verifies the full-payload FNV-1a checksum (`--verify-cache`).
+    pub fn open_verified(path: &Path, expected_fingerprint: u64) -> io::Result<Self> {
+        Self::open_with_options(path, expected_fingerprint, true)
+    }
+
+    pub fn open_with_options(
+        path: &Path,
+        expected_fingerprint: u64,
+        verify_checksum: bool,
+    ) -> io::Result<Self> {
+        let file = File::open(path)?;
+        // SAFETY: Cache files are written atomically via temp file + rename and never mutated in place.
+        let mmap = unsafe { Mmap::map(&file)? };
+        let (version, metadata, entries) =
+            parse_q4_cache_bytes_with_options(&mmap[..], expected_fingerprint, verify_checksum)?;
+        Ok(Self {
+            mmap,
+            entries,
+            metadata,
+            version,
+        })
+    }
+
+    pub fn metadata(&self) -> Q4CacheMetadata {
+        self.metadata
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     pub fn get(&self, name: &str) -> Option<(usize, usize, &[u8], &[u8])> {
@@ -153,6 +264,15 @@ pub fn save_q4_cache(
     path: &Path,
     fingerprint: u64,
     entries: &[Q4CacheEntry<'_>],
+) -> io::Result<()> {
+    save_q4_cache_with_metadata(path, fingerprint, entries, Q4CacheMetadata::default())
+}
+
+pub fn save_q4_cache_with_metadata(
+    path: &Path,
+    fingerprint: u64,
+    entries: &[Q4CacheEntry<'_>],
+    metadata: Q4CacheMetadata,
 ) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -191,7 +311,7 @@ pub fn save_q4_cache(
         w.flush()?;
     }
 
-    // Patch final header with magic, version, count, fingerprint, checksum
+    // Patch final v2 header with magic, version, count, fingerprint, checksum, and metadata
     {
         let mut file = fs::OpenOptions::new().write(true).open(&tmp_path)?;
         let mut header = [0u8; Q4_CACHE_HEADER_SIZE];
@@ -200,6 +320,11 @@ pub fn save_q4_cache(
         header[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
         header[16..24].copy_from_slice(&fingerprint.to_le_bytes());
         header[24..32].copy_from_slice(&payload_hash.to_le_bytes());
+        header[32..34].copy_from_slice(&metadata.hadamard_block.to_le_bytes());
+        header[34] = u8::from(metadata.inverse_folded);
+        header[36..38].copy_from_slice(&metadata.quant_recipe_version.to_le_bytes());
+        header[40..44].copy_from_slice(&metadata.kl_mean.to_le_bytes());
+        header[44..48].copy_from_slice(&metadata.ppl_delta.to_le_bytes());
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
@@ -248,26 +373,37 @@ pub fn compute_fingerprint(tag: &str, total_bytes: u64, tensor_count: u32) -> u6
     h
 }
 
+fn read_u16_at(buf: &[u8], offset: usize) -> io::Result<u16> {
+    let slice = buf
+        .get(offset..offset + 2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unexpected EOF reading u16"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_at(buf: &[u8], offset: usize) -> io::Result<u32> {
+    let slice = buf
+        .get(offset..offset + 4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unexpected EOF reading u32"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_at(buf: &[u8], offset: usize) -> io::Result<u64> {
+    let slice = buf
+        .get(offset..offset + 8)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unexpected EOF reading u64"))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
 fn read_u32(buf: &[u8], cursor: &mut usize) -> io::Result<u32> {
-    if *cursor + 4 > buf.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unexpected EOF reading u32",
-        ));
-    }
-    let v = u32::from_le_bytes(buf[*cursor..*cursor + 4].try_into().unwrap());
+    let v = read_u32_at(buf, *cursor)?;
     *cursor += 4;
     Ok(v)
 }
 
 fn read_u64(buf: &[u8], cursor: &mut usize) -> io::Result<u64> {
-    if *cursor + 8 > buf.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unexpected EOF reading u64",
-        ));
-    }
-    let v = u64::from_le_bytes(buf[*cursor..*cursor + 8].try_into().unwrap());
+    let v = read_u64_at(buf, *cursor)?;
     *cursor += 8;
     Ok(v)
 }
@@ -322,6 +458,7 @@ mod tests {
         save_q4_cache(&path, fp, &entries).expect("save cache");
         let cache = Q4CacheMmap::open(&path, fp).expect("open cache");
         assert_eq!(cache.len(), 2);
+        assert_eq!(cache.version(), Q4_CACHE_VERSION);
 
         let (od, id, q, s) = cache
             .get("model.layers.0.self_attn.q_proj.weight")
@@ -336,12 +473,51 @@ mod tests {
         // Release mmap handle before rewriting the file (required on Windows).
         drop(cache);
 
-        // Corruption rejected via FNV-1a checksum
+        // v2 metadata roundtrip
+        let meta = Q4CacheMetadata {
+            hadamard_block: 64,
+            inverse_folded: true,
+            quant_recipe_version: 2,
+            kl_mean: 0.0125,
+            ppl_delta: 0.08,
+        };
+        save_q4_cache_with_metadata(&path, fp, &entries, meta).expect("save v2");
+        let cache_v2 = Q4CacheMmap::open(&path, fp).expect("open v2");
+        assert_eq!(cache_v2.metadata(), meta);
+        drop(cache_v2);
+
+        // Backward-read compatibility for v1 header
+        let raw_v2 = fs::read(&path).unwrap();
+        let payload = &raw_v2[Q4_CACHE_HEADER_SIZE..];
+        let mut raw_v1 = Vec::with_capacity(Q4_CACHE_HEADER_SIZE_V1 + payload.len());
+        raw_v1.extend_from_slice(&Q4_CACHE_MAGIC);
+        raw_v1.extend_from_slice(&Q4_CACHE_VERSION_V1.to_le_bytes());
+        raw_v1.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        raw_v1.extend_from_slice(&fp.to_le_bytes());
+        raw_v1.extend_from_slice(&fnv1a_64(payload).to_le_bytes());
+        raw_v1.extend_from_slice(payload);
+        let (ver_v1, meta_v1, parsed_v1) = parse_q4_cache_bytes(&raw_v1, fp).expect("parse v1");
+        assert_eq!(ver_v1, Q4_CACHE_VERSION_V1);
+        assert_eq!(meta_v1, Q4CacheMetadata::default());
+        assert_eq!(parsed_v1.len(), 2);
+
+        // Corruption rejected via FNV-1a checksum when verify_checksum is enabled
         let mut raw = fs::read(&path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
         fs::write(&path, &raw).unwrap();
-        assert!(Q4CacheMmap::open(&path, fp).is_err());
+        assert!(Q4CacheMmap::open_verified(&path, fp).is_err());
+        // Lazy-open still succeeds on valid header/bounds without faulting payload
+        assert!(Q4CacheMmap::open(&path, fp).is_ok());
+
+        // Crafted entry count must never OOM/panic
+        let mut evil = [0u8; Q4_CACHE_HEADER_SIZE];
+        evil[0..8].copy_from_slice(&Q4_CACHE_MAGIC);
+        evil[8..12].copy_from_slice(&Q4_CACHE_VERSION.to_le_bytes());
+        evil[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        evil[16..24].copy_from_slice(&fp.to_le_bytes());
+        evil[24..32].copy_from_slice(&fnv1a_64(&[]).to_le_bytes());
+        assert!(parse_q4_cache_bytes(&evil, fp).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -360,8 +360,16 @@ impl KvCacheManager {
                         block_input.extend_from_slice(&tok.to_le_bytes());
                     }
                     prev_digest = sha256(&block_input);
-                    let hash_u64 =
-                        u64::from_le_bytes(prev_digest[0..8].try_into().expect("8 bytes"));
+                    let hash_u64 = u64::from_le_bytes([
+                        prev_digest[0],
+                        prev_digest[1],
+                        prev_digest[2],
+                        prev_digest[3],
+                        prev_digest[4],
+                        prev_digest[5],
+                        prev_digest[6],
+                        prev_digest[7],
+                    ]);
                     out.push((hash_u64, chunk.len()));
                 }
                 out
@@ -541,6 +549,28 @@ impl KvCacheManager {
             let _ = fs::remove_file(&manifest_tmp);
         }
         saved
+    }
+
+    /// Removes persisted `*.kv` blocks and `manifest.txt` from `dir` (ZDR purge helper).
+    pub fn purge_cold_dir(dir: &std::path::Path) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if (name_s.ends_with(".kv")
+                || name_s.ends_with(".kv.tmp")
+                || name_s == "manifest.txt"
+                || name_s == "manifest.txt.tmp")
+                && fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Restores previously persisted KV prefix blocks from `cold_dir/manifest.txt`.
