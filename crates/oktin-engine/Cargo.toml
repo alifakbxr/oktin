@@ -23,3 +23,6 @@ oktin-rocm = { path = "../oktin-rocm", optional = true }
 oktin-scheduler = { path = "../oktin-scheduler" }
 oktin-tokenizer = { path = "../oktin-tokenizer" }
 oktin-vulkan = { path = "../oktin-vulkan", optional = true }
+
+[lints]
+workspace = true

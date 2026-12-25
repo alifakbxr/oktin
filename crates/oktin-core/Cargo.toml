@@ -17,3 +17,6 @@ oktin-loader = { path = "../oktin-loader" }
 oktin-protocol = { path = "../oktin-protocol" }
 oktin-quant = { path = "../oktin-quant" }
 rayon = "1.10"
+
+[lints]
+workspace = true

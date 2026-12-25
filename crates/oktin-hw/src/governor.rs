@@ -312,8 +312,10 @@ pub fn compute_governor_plan(
         (_, TrimLevel::Mild) => 1,
         (_, TrimLevel::Moderate | TrimLevel::High | TrimLevel::Critical) => 2,
     };
-    // Zero-crash SBC/low-RAM rule: default to hybrid k8v4 KV cache on <= 8 GB systems.
-    let recommended_kv_quant = if total_ram_mb > 0 && total_ram_mb <= 8192 {
+    // Adaptive low-RAM rule derived from available memory headroom (pure, no fixed total-RAM ceiling).
+    let recommended_kv_quant = if (avail_ram_mb > 0 && avail_ram_mb <= 4096)
+        || (total_ram_mb > 0 && avail_ram_mb > 0 && avail_ram_mb * 4 < total_ram_mb)
+    {
         "k8v4"
     } else {
         "bf16"

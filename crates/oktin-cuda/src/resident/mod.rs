@@ -17,6 +17,11 @@ mod speculative;
 
 #[cfg(feature = "cuda")]
 pub use buffers::*;
+#[cfg(feature = "cuda")]
+pub use kv_store::{
+    cuda_l2_pin_window, cuda_l2_reset_window, cuda_sm_version, cuda_supports_tma_wgmma,
+    q4_unpack_magic_bf16, turbo_fwht_rotate_f32, MultiSeqKvPool,
+};
 
 #[cfg(feature = "cuda")]
 use crate::CudaError;
@@ -34,14 +39,12 @@ pub struct ResidentCudaEngine {
     pub final_norm_w: DeviceBuf,
     pub lm_head_w: Option<DeviceWeight>, // None => tied to embed_w
     pub layers: Vec<ResidentLayerWeights>,
-    pub cpu_layers: Vec<CpuLayer>,
-    cpu_cfg: CpuModelConfig,
-    cpu_rope: CpuRope,
+    pub cpu_overflow: Option<Box<dyn oktin_backend::HybridCpuOverflow>>,
     pub k_caches: Vec<DeviceBuf>,
     pub v_caches: Vec<DeviceBuf>,
     pub k_scales: Vec<DeviceBuf>,
     pub v_scales: Vec<DeviceBuf>,
-    pub kv_quant: KvQuantMode,
+    pub kv_quant: oktin_protocol::KvMode,
     // Scratch buffers
     d_hidden: DeviceBuf,
     d_normed: DeviceBuf,
@@ -139,7 +142,7 @@ impl ResidentCudaEngine {
             final_norm_w,
             lm_head_w,
             layers,
-            KvQuantMode::Bf16,
+            oktin_protocol::KvMode::Bf16,
         )
     }
 
@@ -149,21 +152,21 @@ impl ResidentCudaEngine {
         final_norm_w: DeviceBuf,
         lm_head_w: Option<DeviceWeight>,
         layers: Vec<ResidentLayerWeights>,
-        kv_quant: KvQuantMode,
+        kv_quant: oktin_protocol::KvMode,
     ) -> Result<Self, CudaError> {
         let n_layers = layers.len();
         let (k_bytes, v_bytes, scale_bytes) = match kv_quant {
-            KvQuantMode::Bf16 => (
+            oktin_protocol::KvMode::Bf16 => (
                 cfg.max_seq * cfg.kv_dim * 2,
                 cfg.max_seq * cfg.kv_dim * 2,
                 0,
             ),
-            KvQuantMode::Q8 => (
+            oktin_protocol::KvMode::Q8 => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.num_kv_heads * 4,
             ),
-            KvQuantMode::K8V4 | KvQuantMode::Turbo => (
+            oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * (cfg.kv_dim / 2),
                 cfg.max_seq * cfg.num_kv_heads * 4,
@@ -258,13 +261,11 @@ impl ResidentCudaEngine {
             cuda_graph_head_exec: std::ptr::null_mut(),
             use_cuda_graph: std::env::var_os("OKTIN_NO_CUDA_GRAPH").is_none(),
             cfg: cfg.clone(),
-            cpu_cfg: to_cpu_cfg(&cfg),
-            cpu_rope: CpuRope::new(cfg.head_dim, cfg.rope_theta),
             embed_w,
             final_norm_w,
             lm_head_w,
             layers,
-            cpu_layers: Vec::new(),
+            cpu_overflow: None,
             k_caches,
             v_caches,
             k_scales,
@@ -301,7 +302,11 @@ impl ResidentCudaEngine {
         }
     }
 
-    pub fn set_cpu_layers(&mut self, cpu_layers: Vec<CpuLayer>) {
-        self.cpu_layers = cpu_layers;
+    pub fn cpu_layer_count(&self) -> usize {
+        self.cpu_overflow.as_ref().map_or(0, |o| o.layer_count())
+    }
+
+    pub fn set_cpu_overflow(&mut self, overflow: Box<dyn oktin_backend::HybridCpuOverflow>) {
+        self.cpu_overflow = Some(overflow);
     }
 }

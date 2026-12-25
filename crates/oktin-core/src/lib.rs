@@ -258,388 +258,8 @@ unsafe fn dot_f32_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
     sum
 }
 
-#[inline]
-fn dot_bf16_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            return unsafe { dot_bf16_f32_avx512(row_bytes, vec) };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
-            return unsafe { dot_bf16_f32_avx2(row_bytes, vec) };
-        }
-    }
-    let mut sum = 0.0f32;
-    for (c, &v) in row_bytes.as_chunks::<2>().0.iter().zip(vec.iter()) {
-        sum += bf16_to_f32(u16::from_le_bytes([c[0], c[1]])) * v;
-    }
-    sum
-}
-
-#[inline]
-fn dot_f32_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f") {
-            return unsafe { dot_f32_f32_avx512(row_bytes, vec) };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
-            return unsafe { dot_f32_f32_avx2(row_bytes, vec) };
-        }
-    }
-    let mut sum = 0.0f32;
-    for (c, &v) in row_bytes.as_chunks::<4>().0.iter().zip(vec.iter()) {
-        sum += f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * v;
-    }
-    sum
-}
-
-pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "vector dimensions must match");
-    let (chunks_a, rem_a) = a.as_chunks::<4>();
-    let (chunks_b, rem_b) = b.as_chunks::<4>();
-    let mut sum = 0.0f32;
-
-    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
-        sum += ca[0] * cb[0] + ca[1] * cb[1] + ca[2] * cb[2] + ca[3] * cb[3];
-    }
-    for (ra, rb) in rem_a.iter().zip(rem_b.iter()) {
-        sum += ra * rb;
-    }
-    sum
-}
-
-pub fn matvec(matrix: &[f32], vec: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    assert_eq!(matrix.len(), rows * cols, "matrix size mismatch");
-    assert_eq!(vec.len(), cols, "vector size mismatch");
-    let mut out = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let row_slice = &matrix[r * cols..(r + 1) * cols];
-        out.push(dot_product(row_slice, vec));
-    }
-    out
-}
-
-pub fn rms_norm(x: &[f32], eps: f32) -> Vec<f32> {
-    if x.is_empty() {
-        return Vec::new();
-    }
-    let mean_sq = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
-    let scale = 1.0 / (mean_sq + eps).sqrt();
-    x.iter().map(|&v| v * scale).collect()
-}
-
-pub fn rms_norm_weighted(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    assert_eq!(x.len(), weight.len(), "rms_norm weight size mismatch");
-    if x.is_empty() {
-        return Vec::new();
-    }
-    let mean_sq = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
-    let scale = 1.0 / (mean_sq + eps).sqrt();
-    x.iter()
-        .zip(weight.iter())
-        .map(|(&v, &w)| v * scale * w)
-        .collect()
-}
-
-pub fn softmax(logits: &[f32]) -> Vec<f32> {
-    if logits.is_empty() {
-        return Vec::new();
-    }
-    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let exps: Vec<f32> = logits.iter().map(|&v| (v - max_val).exp()).collect();
-    let sum: f32 = exps.iter().sum();
-    if sum <= 0.0 {
-        return vec![1.0 / (logits.len() as f32); logits.len()];
-    }
-    exps.into_iter().map(|e| e / sum).collect()
-}
-
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits & 0x7c00) >> 10) as u32;
-    let frac = (bits & 0x03ff) as u32;
-    if exp == 0 {
-        if frac == 0 {
-            f32::from_bits(sign)
-        } else {
-            let mut m = frac;
-            let mut e = 127 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ff;
-            f32::from_bits(sign | (e << 23) | (m << 13))
-        }
-    } else if exp == 0x1f {
-        f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
-    } else {
-        f32::from_bits(sign | ((exp + 127 - 15) << 23) | (frac << 13))
-    }
-}
-
-fn bf16_to_f32(bits: u16) -> f32 {
-    f32::from_bits((bits as u32) << 16)
-}
-
-fn decode_tensor_f32(
-    loader: &dyn ModelFormatLoader,
-    entry: &TensorEntry,
-) -> Result<Vec<f32>, EngineError> {
-    let raw = loader
-        .weights_slice(&entry.name)
-        .map_err(|e| EngineError::ModelSliceError(e.to_string()))?;
-    match entry.dtype {
-        TensorDtype::F32 => {
-            if !raw.len().is_multiple_of(4) {
-                return Err(EngineError::ModelSliceError(format!(
-                    "tensor {} F32 byte len {} not divisible by 4",
-                    entry.name,
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect())
-        }
-        TensorDtype::F16 => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(EngineError::ModelSliceError(format!(
-                    "tensor {} F16 byte len {} not divisible by 2",
-                    entry.name,
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect())
-        }
-        TensorDtype::BF16 => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(EngineError::ModelSliceError(format!(
-                    "tensor {} BF16 byte len {} not divisible by 2",
-                    entry.name,
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect())
-        }
-        TensorDtype::Q8_0 | TensorDtype::Q4_0 | TensorDtype::Int4Awq | TensorDtype::Int4Gptq | TensorDtype::MlxQ4 => {
-            Err(EngineError::ModelSliceError(format!(
-                "tensor '{}' uses raw quantized dtype {:?} without group scales in TransformerEngine fallback; load via resident CPU/CUDA engine",
-                entry.name, entry.dtype
-            )))
-        }
-    }
-}
-
-fn decode_row_f32(
-    loader: &dyn ModelFormatLoader,
-    entry: &TensorEntry,
-    row: usize,
-    cols: usize,
-) -> Result<Vec<f32>, EngineError> {
-    let raw = loader
-        .weights_slice(&entry.name)
-        .map_err(|e| EngineError::ModelSliceError(e.to_string()))?;
-    match entry.dtype {
-        TensorDtype::F32 => {
-            let start = row * cols * 4;
-            let end = start + cols * 4;
-            if end > raw.len() {
-                return Ok(vec![0.0f32; cols]);
-            }
-            Ok(raw[start..end]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect())
-        }
-        TensorDtype::F16 => {
-            let start = row * cols * 2;
-            let end = start + cols * 2;
-            if end > raw.len() {
-                return Ok(vec![0.0f32; cols]);
-            }
-            Ok(raw[start..end]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect())
-        }
-        TensorDtype::BF16 => {
-            let start = row * cols * 2;
-            let end = start + cols * 2;
-            if end > raw.len() {
-                return Ok(vec![0.0f32; cols]);
-            }
-            Ok(raw[start..end]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect())
-        }
-        _ => {
-            let full = decode_tensor_f32(loader, entry)?;
-            let start = row * cols;
-            let end = start + cols;
-            if end <= full.len() {
-                Ok(full[start..end].to_vec())
-            } else {
-                Ok(vec![0.0f32; cols])
-            }
-        }
-    }
-}
-
-fn matvec_entry(
-    loader: &dyn ModelFormatLoader,
-    entry: &TensorEntry,
-    vec: &[f32],
-    rows: usize,
-    cols: usize,
-) -> Result<Vec<f32>, EngineError> {
-    assert_eq!(vec.len(), cols, "vector size mismatch");
-    let raw = loader
-        .weights_slice(&entry.name)
-        .map_err(|e| EngineError::ModelSliceError(e.to_string()))?;
-
-    let pool = PersistentPool::global();
-    let num_threads = if rows >= 64 && pool.workers > 1 {
-        pool.workers.min(rows / 16)
-    } else {
-        1
-    };
-
-    match entry.dtype {
-        TensorDtype::F32 => {
-            let mut out = vec![0.0f32; rows];
-            pool.parallel_chunks(&mut out, num_threads, |r_offset, chunk| {
-                for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
-                    let r = r_offset + sub_idx;
-                    let start = r * cols * 4;
-                    let row_bytes = &raw[start..start + cols * 4];
-                    *out_val = dot_f32_row(row_bytes, vec);
-                }
-            });
-            Ok(out)
-        }
-        TensorDtype::F16 => {
-            let mut out = vec![0.0f32; rows];
-            pool.parallel_chunks(&mut out, num_threads, |r_offset, chunk| {
-                for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
-                    let r = r_offset + sub_idx;
-                    let start = r * cols * 2;
-                    let row_bytes = &raw[start..start + cols * 2];
-                    let mut sum = 0.0f32;
-                    for (c, &v) in row_bytes.as_chunks::<2>().0.iter().zip(vec.iter()) {
-                        sum += f16_to_f32(u16::from_le_bytes([c[0], c[1]])) * v;
-                    }
-                    *out_val = sum;
-                }
-            });
-            Ok(out)
-        }
-        TensorDtype::BF16 => {
-            let mut out = vec![0.0f32; rows];
-            pool.parallel_chunks(&mut out, num_threads, |r_offset, chunk| {
-                for (sub_idx, out_val) in chunk.iter_mut().enumerate() {
-                    let r = r_offset + sub_idx;
-                    let start = r * cols * 2;
-                    let row_bytes = &raw[start..start + cols * 2];
-                    *out_val = dot_bf16_row(row_bytes, vec);
-                }
-            });
-            Ok(out)
-        }
-        _ => {
-            let w = decode_tensor_f32(loader, entry)?;
-            Ok(matvec(&w, vec, rows, cols))
-        }
-    }
-}
-
-pub fn silu(x: &[f32]) -> Vec<f32> {
-    x.iter()
-        .map(|&v| {
-            let sigmoid = 1.0 / (1.0 + (-v).exp());
-            v * sigmoid
-        })
-        .collect()
-}
-
-pub fn swiglu(gate: &[f32], up: &[f32]) -> Vec<f32> {
-    assert_eq!(gate.len(), up.len(), "gate and up dimensions must match");
-    let act = silu(gate);
-    act.iter().zip(up.iter()).map(|(&a, &u)| a * u).collect()
-}
-
-pub fn apply_rope(x: &mut [f32], pos: usize, head_dim: usize, theta: f32) {
-    for i in (0..head_dim).step_by(2) {
-        let freq = 1.0 / theta.powf((i as f32) / (head_dim as f32));
-        let angle = (pos as f32) * freq;
-        let cos = angle.cos();
-        let sin = angle.sin();
-
-        let x0 = x[i];
-        let x1 = x[i + 1];
-        x[i] = x0 * cos - x1 * sin;
-        x[i + 1] = x0 * sin + x1 * cos;
-    }
-}
-
-pub fn apply_rope_half(x: &mut [f32], pos: usize, head_dim: usize, theta: f32) {
-    let half = head_dim / 2;
-    for i in 0..half {
-        let freq = 1.0 / theta.powf(((2 * i) as f32) / (head_dim as f32));
-        let angle = (pos as f32) * freq;
-        let cos = angle.cos();
-        let sin = angle.sin();
-
-        let x0 = x[i];
-        let x1 = x[i + half];
-        x[i] = x0 * cos - x1 * sin;
-        x[i + half] = x0 * sin + x1 * cos;
-    }
-}
-
-pub fn argmax(logits: &[f32]) -> usize {
-    let mut best = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &x) in logits.iter().enumerate() {
-        if x.is_finite() && x > best_v {
-            best_v = x;
-            best = i;
-        }
-    }
-    best
-}
-
-/// Reads Linux Pressure Stall Information (PSI) for memory via `oktin-hw` governor.
-/// Returns avg10 memory pressure stall percentage (0.0 to 100.0).
-pub fn read_linux_memory_psi() -> Option<f64> {
-    if !std::path::Path::new("/proc/pressure/memory").exists() {
-        return None;
-    }
-    Some(read_psi_memory().some_avg10 as f64)
-}
+mod math_ops;
+pub use math_ops::*;
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -704,6 +324,7 @@ pub struct TransformerEngine {
     hot_ram_budget_mb: u64,
     pub deterministic: bool,
     pub psi_threshold: f64,
+    allow_prefix_cache: bool,
     session_kv: Option<CachedSessionKv>,
 }
 
@@ -724,8 +345,20 @@ impl TransformerEngine {
             hot_ram_budget_mb,
             deterministic,
             psi_threshold: 25.0, // Default 25% PSI stall
+            allow_prefix_cache: true,
             session_kv: None,
         }
+    }
+
+    /// Enables or disables cross-request shared KV prefix cache lookups and inserts.
+    /// When `false` (ZDR `Strict` / `Ephemeral`), `kv_hit_pct` is guaranteed to be `0.0`.
+    pub fn set_allow_prefix_cache(&mut self, allow: bool) {
+        self.allow_prefix_cache = allow;
+    }
+
+    /// Returns whether cross-request shared KV prefix caching is enabled.
+    pub fn allow_prefix_cache(&self) -> bool {
+        self.allow_prefix_cache
     }
 
     pub fn from_profile(
@@ -831,8 +464,11 @@ impl TransformerEngine {
 
         self.pre_flight_check(tokens.len())?;
 
-        let (cached_tokens, cached_payloads) =
-            self.kv_cache.lookup_prefix(tenant_id, model_id, tokens);
+        let (cached_tokens, cached_payloads) = if self.allow_prefix_cache {
+            self.kv_cache.lookup_prefix(tenant_id, model_id, tokens)
+        } else {
+            (0, Vec::new())
+        };
         let new_prefill_tokens = tokens.len().saturating_sub(cached_tokens);
 
         let activated = if new_prefill_tokens == 0 {
@@ -864,25 +500,27 @@ impl TransformerEngine {
         };
 
         // Store new completed blocks into Shared KV Cache with MiKV roles
-        let hashes = self
-            .kv_cache
-            .prefix_block_hashes(tenant_id, model_id, tokens);
-        let block_size = self.kv_cache.block_size();
-        for (idx, (hash, count)) in hashes.iter().enumerate() {
-            let block_end = (idx + 1) * block_size;
-            if block_end > cached_tokens {
-                // First 2 blocks (32 tokens) treated as Anchor (system prompt / preamble)
-                let role = if block_end <= 32 {
-                    KvBlockRole::Anchor
-                } else {
-                    KvBlockRole::History
-                };
-                self.kv_cache
-                    .insert_block_with_role(*hash, *count, &activated, role);
+        if self.allow_prefix_cache {
+            let hashes = self
+                .kv_cache
+                .prefix_block_hashes(tenant_id, model_id, tokens);
+            let block_size = self.kv_cache.block_size();
+            for (idx, (hash, count)) in hashes.iter().enumerate() {
+                let block_end = (idx + 1) * block_size;
+                if block_end > cached_tokens {
+                    // First 2 blocks (32 tokens) treated as Anchor (system prompt / preamble)
+                    let role = if block_end <= 32 {
+                        KvBlockRole::Anchor
+                    } else {
+                        KvBlockRole::History
+                    };
+                    self.kv_cache
+                        .insert_block_with_role(*hash, *count, &activated, role);
+                }
             }
-        }
-        if let Some((last_hash, _)) = hashes.last() {
-            let _ = self.kv_cache.radix_insert(tokens, *last_hash);
+            if let Some((last_hash, _)) = hashes.last() {
+                let _ = self.kv_cache.radix_insert(tokens, *last_hash);
+            }
         }
 
         // Project activation into logits.
@@ -958,7 +596,11 @@ impl TransformerEngine {
 
         self.pre_flight_check(tokens.len())?;
 
-        let (cached_tokens, _) = self.kv_cache.lookup_prefix(tenant_id, model_id, tokens);
+        let (cached_tokens, _) = if self.allow_prefix_cache {
+            self.kv_cache.lookup_prefix(tenant_id, model_id, tokens)
+        } else {
+            (0, Vec::new())
+        };
         let new_prefill_tokens = tokens.len().saturating_sub(cached_tokens);
 
         let entries = loader.tensor_entries();
@@ -1182,20 +824,22 @@ impl TransformerEngine {
         let final_hidden = rms_norm_weighted(last_state, &final_norm_w, rms_eps);
 
         // Update KV Cache with MiKV roles
-        let hashes = self
-            .kv_cache
-            .prefix_block_hashes(tenant_id, model_id, tokens);
-        let block_size = self.kv_cache.block_size();
-        for (idx, (hash, count)) in hashes.iter().enumerate() {
-            let block_end = (idx + 1) * block_size;
-            if block_end > cached_tokens {
-                let role = if block_end <= 32 {
-                    KvBlockRole::Anchor
-                } else {
-                    KvBlockRole::History
-                };
-                self.kv_cache
-                    .insert_block_with_role(*hash, *count, &final_hidden, role);
+        if self.allow_prefix_cache {
+            let hashes = self
+                .kv_cache
+                .prefix_block_hashes(tenant_id, model_id, tokens);
+            let block_size = self.kv_cache.block_size();
+            for (idx, (hash, count)) in hashes.iter().enumerate() {
+                let block_end = (idx + 1) * block_size;
+                if block_end > cached_tokens {
+                    let role = if block_end <= 32 {
+                        KvBlockRole::Anchor
+                    } else {
+                        KvBlockRole::History
+                    };
+                    self.kv_cache
+                        .insert_block_with_role(*hash, *count, &final_hidden, role);
+                }
             }
         }
 
@@ -1548,326 +1192,4 @@ impl TransformerEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_tensor_math_primitives() {
-        let a = [1.0, 2.0, 3.0, 4.0, 5.0];
-        let b = [2.0, 1.0, 0.5, 0.25, -1.0];
-        let dot = dot_product(&a, &b);
-        assert!((dot - 1.5).abs() < 1e-5);
-
-        let mat = [1.0, 0.0, 0.0, 1.0]; // 2x2 identity
-        let vec = [3.0, 4.0];
-        let res = matvec(&mat, &vec, 2, 2);
-        assert_eq!(res, vec![3.0, 4.0]);
-
-        let norm = rms_norm(&[3.0, 4.0], 1e-5);
-        assert_eq!(norm.len(), 2);
-
-        let s = silu(&[0.0, 1.0]);
-        assert_eq!(s[0], 0.0);
-        assert!(s[1] > 0.0);
-
-        let sw = swiglu(&[0.0, 1.0], &[2.0, 3.0]);
-        assert_eq!(sw[0], 0.0);
-        assert!(sw[1] > 0.0);
-
-        let mut rope_v = [1.0f32, 2.0, 3.0, 4.0];
-        apply_rope(&mut rope_v, 1, 4, 10000.0);
-        assert_ne!(rope_v, [1.0f32, 2.0, 3.0, 4.0]);
-
-        assert_eq!(argmax(&[0.1, 0.9, 0.3]), 1);
-    }
-
-    #[test]
-    fn test_pre_flight_check_and_deterministic_mode() {
-        // Deterministic mode with F32 KV cache produces exact zero-diff output
-        let kv = KvCacheManager::new(4, KvQuantization::F32, 10_000, 10_000, None);
-        let mut engine = TransformerEngine::new(16, 2, 64, kv, 1000, true);
-
-        // Pre-flight check ok
-        assert!(engine.pre_flight_check(100).is_ok());
-
-        // Pre-flight reject on tiny budget
-        let kv2 = KvCacheManager::new(4, KvQuantization::Q8, 10_000, 10_000, None);
-        let engine_low = TransformerEngine::new(1024, 2, 64, kv2, 1, true);
-        let err = engine_low.pre_flight_check(5000).unwrap_err();
-        assert!(matches!(err, EngineError::PreFlightBudgetExceeded { .. }));
-
-        // Deterministic mode produces exact zero-diff output across repeated runs
-        let tokens = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        let out1 = engine.forward(None, "m", &tokens).expect("f1");
-        let out2 = engine.forward(None, "m", &tokens).expect("f2");
-        assert_eq!(out1.emitted_token_id, out2.emitted_token_id);
-        assert_eq!(out1.top_logits, out2.top_logits);
-    }
-
-    #[test]
-    fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
-        use oktin_loader::{
-            build_oktin_file, MappedModel, SafeTensorsLoader, TensorDtype as LoaderDtype,
-            TensorSpec,
-        };
-        use std::io::Write;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let hidden = 8usize;
-        let layers = 2usize;
-        let vocab = 16usize;
-        let inter = 16usize;
-
-        let make_weights = |count: usize, seed: f32| -> Vec<u8> {
-            let mut bytes = Vec::with_capacity(count * 4);
-            for i in 0..count {
-                let val = (((i % 17) as f32) - 8.0) * 0.02 + seed;
-                bytes.extend_from_slice(&val.to_le_bytes());
-            }
-            bytes
-        };
-
-        let make_ones = |count: usize| -> Vec<u8> {
-            let mut bytes = Vec::with_capacity(count * 4);
-            for _ in 0..count {
-                bytes.extend_from_slice(&1.0f32.to_le_bytes());
-            }
-            bytes
-        };
-
-        let mut raw_tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
-        raw_tensors.push((
-            "model.embed_tokens.weight".to_string(),
-            vec![vocab, hidden],
-            make_weights(vocab * hidden, 0.01),
-        ));
-        for l in 0..layers {
-            raw_tensors.push((
-                format!("model.layers.{l}.input_layernorm.weight"),
-                vec![hidden],
-                make_ones(hidden),
-            ));
-            raw_tensors.push((
-                format!("model.layers.{l}.self_attn.q_proj.weight"),
-                vec![hidden, hidden],
-                make_weights(hidden * hidden, 0.02 * (l as f32 + 1.0)),
-            ));
-            raw_tensors.push((
-                format!("model.layers.{l}.self_attn.k_proj.weight"),
-                vec![hidden, hidden],
-                make_weights(hidden * hidden, -0.01),
-            ));
-            raw_tensors.push((
-                format!("model.layers.{l}.self_attn.v_proj.weight"),
-                vec![hidden, hidden],
-                make_weights(hidden * hidden, 0.015),
-            ));
-            raw_tensors.push((
-                format!("model.layers.{l}.self_attn.o_proj.weight"),
-                vec![hidden, hidden],
-                make_weights(hidden * hidden, 0.005),
-            ));
-            raw_tensors.push((
-                format!("model.layers.{l}.post_attention_layernorm.weight"),
-                vec![hidden],
-                make_ones(hidden),
-            ));
-            raw_tensors.push((
-                format!("model.layers.{l}.mlp.gate_proj.weight"),
-                vec![inter, hidden],
-                make_weights(inter * hidden, 0.01),
-            ));
-            raw_tensors.push((
-                format!("model.layers.{l}.mlp.up_proj.weight"),
-                vec![inter, hidden],
-                make_weights(inter * hidden, 0.02),
-            ));
-            raw_tensors.push((
-                format!("model.layers.{l}.mlp.down_proj.weight"),
-                vec![hidden, inter],
-                make_weights(hidden * inter, -0.005),
-            ));
-        }
-        raw_tensors.push((
-            "model.norm.weight".to_string(),
-            vec![hidden],
-            make_ones(hidden),
-        ));
-        raw_tensors.push((
-            "lm_head.weight".to_string(),
-            vec![vocab, hidden],
-            make_weights(vocab * hidden, 0.03),
-        ));
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("oktin_core_real_fwd_{nanos}"));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // 1. Write .oktin file
-        let oktin_path = dir.join("model.oktin");
-        let specs: Vec<TensorSpec> = raw_tensors
-            .iter()
-            .map(|(name, shape, data)| TensorSpec {
-                name: name.clone(),
-                dtype: LoaderDtype::F32,
-                shape: shape.clone(),
-                data: data.clone(),
-                quant_meta: None,
-            })
-            .collect();
-        let oktin_bytes = build_oktin_file(hidden as u32, layers as u32, vocab as u32, &specs);
-        std::fs::write(&oktin_path, oktin_bytes).unwrap();
-
-        // 2. Write .safetensors file + config.json
-        let config_json = format!(
-            r#"{{"hidden_size": {hidden}, "num_hidden_layers": {layers}, "vocab_size": {vocab}}}"#
-        );
-        std::fs::write(dir.join("config.json"), config_json).unwrap();
-
-        let st_path = dir.join("model.safetensors");
-        let mut header_entries = Vec::new();
-        let mut payload = Vec::new();
-        let mut offset = 0usize;
-        for (name, shape, data) in &raw_tensors {
-            let end = offset + data.len();
-            let shape_str = shape
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            header_entries.push(format!(
-                r#""{name}": {{"dtype": "F32", "shape": [{shape_str}], "data_offsets": [{offset}, {end}]}}"#
-            ));
-            payload.extend_from_slice(data);
-            offset = end;
-        }
-        let header_json = format!("{{{}}}", header_entries.join(", "));
-        let header_bytes = header_json.as_bytes();
-        let mut st_file = std::fs::File::create(&st_path).unwrap();
-        st_file
-            .write_all(&(header_bytes.len() as u64).to_le_bytes())
-            .unwrap();
-        st_file.write_all(header_bytes).unwrap();
-        st_file.write_all(&payload).unwrap();
-
-        let mapped_oktin = MappedModel::open(&oktin_path).expect("open oktin");
-        let mapped_st = SafeTensorsLoader::open(&st_path).expect("open safetensors");
-
-        let tokens = vec![1, 4, 7, 2, 9];
-
-        let kv1 = KvCacheManager::new(16, KvQuantization::F32, 1024 * 1024, 1024 * 1024, None);
-        let mut eng_oktin = TransformerEngine::new(hidden, layers, vocab, kv1, 1024, true);
-
-        let kv2 = KvCacheManager::new(16, KvQuantization::F32, 1024 * 1024, 1024 * 1024, None);
-        let mut eng_st = TransformerEngine::new(hidden, layers, vocab, kv2, 1024, true);
-
-        let ref_out = eng_oktin
-            .forward_with_loader(&mapped_oktin, None, "test-model", &tokens, true)
-            .expect("oktin forward");
-
-        // 100 deterministic runs comparing .safetensors vs .oktin: 0 diff token & logits
-        for _ in 0..100 {
-            let out_oktin = eng_oktin
-                .forward_with_loader(&mapped_oktin, None, "test-model", &tokens, true)
-                .expect("oktin repeat");
-            let out_st = eng_st
-                .forward_with_loader(&mapped_st, None, "test-model", &tokens, true)
-                .expect("safetensors repeat");
-
-            assert_eq!(out_oktin.emitted_token_id, ref_out.emitted_token_id);
-            assert_eq!(out_st.emitted_token_id, ref_out.emitted_token_id);
-            assert_eq!(out_oktin.top_logits, ref_out.top_logits);
-            assert_eq!(out_st.top_logits, ref_out.top_logits);
-        }
-
-        // Test FIX-11: Multi-turn CachedSessionKv prefix reuse invariant and bit-identical output
-        let mut eng_stream = TransformerEngine::new(
-            hidden,
-            layers,
-            vocab,
-            KvCacheManager::new(16, KvQuantization::F32, 1024 * 1024, 1024 * 1024, None),
-            1024,
-            true,
-        );
-
-        let turn1_tokens = vec![1, 4, 7];
-        let mut turn1_out = Vec::new();
-        let (cached1, new1, gen1) = eng_stream
-            .generate_stream_with_loader(
-                &mapped_st,
-                None,
-                "test-model",
-                &turn1_tokens,
-                3,
-                None,
-                false,
-                |t| {
-                    turn1_out.push(t);
-                    true
-                },
-            )
-            .expect("turn 1 stream");
-        assert_eq!(cached1, 0);
-        assert_eq!(new1, 3);
-        assert_eq!(gen1, 3);
-
-        // Turn 2 shares turn1_tokens + turn1_out as prefix, adds follow-up token 9
-        let mut turn2_prompt = turn1_tokens.clone();
-        turn2_prompt.extend_from_slice(&turn1_out);
-        turn2_prompt.push(9);
-
-        let mut turn2_out = Vec::new();
-        let (cached2, new2, gen2) = eng_stream
-            .generate_stream_with_loader(
-                &mapped_st,
-                None,
-                "test-model",
-                &turn2_prompt,
-                3,
-                None,
-                false,
-                |t| {
-                    turn2_out.push(t);
-                    true
-                },
-            )
-            .expect("turn 2 stream with kv reuse");
-        assert_eq!(
-            cached2,
-            turn1_prompt_and_gen_len(turn1_tokens.len() + turn1_out.len(), turn2_prompt.len())
-        );
-        assert_eq!(new2, 1); // Only 1 token prefilled!
-        assert_eq!(gen2, 3);
-
-        // Verify clean reset on clear_session_kv
-        eng_stream.clear_session_kv();
-        let mut turn3_out = Vec::new();
-        let (cached3, new3, _) = eng_stream
-            .generate_stream_with_loader(
-                &mapped_st,
-                None,
-                "test-model",
-                &turn2_prompt,
-                3,
-                None,
-                false,
-                |t| {
-                    turn3_out.push(t);
-                    true
-                },
-            )
-            .expect("turn 3 after clear");
-        assert_eq!(cached3, 0);
-        assert_eq!(new3, turn2_prompt.len());
-        assert_eq!(turn3_out, turn2_out); // Identical generation output!
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn turn1_prompt_and_gen_len(prefix_len: usize, prompt_len: usize) -> usize {
-        prefix_len.min(prompt_len.saturating_sub(1))
-    }
-}
+mod tests;

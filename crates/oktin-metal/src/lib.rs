@@ -387,4 +387,35 @@ mod tests {
         assert_eq!(reports.len(), 18);
         assert!(reports.iter().all(|r| r.passed));
     }
+
+    #[test]
+    fn test_metal_msl_kernel_symbol_parity() {
+        let src = include_str!("../../../backends/metal/q4_gemv.metal");
+        let required_kernels = [
+            "q4_g64_gemv",
+            "bf16_gemv",
+            "rmsnorm_f32",
+            "rope_apply_f32",
+            "swiglu_silu_mul_f32",
+            "add_inplace_f32",
+            "gqa_attention_kv_f32",
+            "embed_lookup_f32",
+            "residual_add_rmsnorm_f32",
+            "quantize_act_q8",
+            "gemm_prefill_q4",
+            "qkv_proj_fused_q4",
+            "kv_append_f32",
+            "attention_prefill_f32",
+            "mla_absorb_kv_f32",
+            "moe_route_gather_f32",
+            "rep_penalty_f32",
+            "argmax_sample_f32",
+        ];
+        for sym in required_kernels {
+            assert!(
+                src.contains(sym),
+                "missing MSL kernel '{sym}' in backends/metal/q4_gemv.metal"
+            );
+        }
+    }
 }

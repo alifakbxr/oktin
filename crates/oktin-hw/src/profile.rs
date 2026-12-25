@@ -435,7 +435,10 @@ impl OktinDeviceProfile {
             IoStrategy::BufferedFallback
         };
 
-        let kv_compressor = if self.mem_budget.total_mb > 0 && self.mem_budget.total_mb <= 8192 {
+        let kv_compressor = if (self.mem_budget.available_mb > 0
+            && self.mem_budget.available_mb < 4096)
+            || (self.mem_budget.hot_ram_budget_mb > 0 && self.mem_budget.hot_ram_budget_mb < 6144)
+        {
             "fast_turboquant_k8v4"
         } else {
             "k8v4"

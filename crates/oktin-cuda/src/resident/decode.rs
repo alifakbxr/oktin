@@ -21,7 +21,7 @@ impl ResidentCudaEngine {
         compute_logits: bool,
     ) -> Result<u32, CudaError> {
         if self.use_cuda_graph {
-            if self.cpu_layers.is_empty() {
+            if self.cpu_layer_count() == 0 {
                 return self.forward_token_graph(token_id, pos, compute_logits);
             }
             return self.forward_token_hybrid_graph(token_id, pos, compute_logits);
@@ -135,7 +135,7 @@ impl ResidentCudaEngine {
                 }
 
                 match self.kv_quant {
-                    KvQuantMode::K8V4 | KvQuantMode::Turbo => {
+                    oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
                         chk(oktin_rope_kv_append_k8v4_batch(
                             self.d_q.as_f32_ptr(),
                             self.d_k.as_f32_ptr(),
@@ -166,7 +166,7 @@ impl ResidentCudaEngine {
                             scale,
                         ))?;
                     }
-                    KvQuantMode::Q8 => {
+                    oktin_protocol::KvMode::Q8 => {
                         chk(oktin_rope_kv_append_q8_batch(
                             self.d_q.as_f32_ptr(),
                             self.d_k.as_f32_ptr(),
@@ -197,7 +197,7 @@ impl ResidentCudaEngine {
                             scale,
                         ))?;
                     }
-                    KvQuantMode::Bf16 => {
+                    oktin_protocol::KvMode::Bf16 => {
                         chk(oktin_rope_apply(
                             self.d_q.as_f32_ptr(),
                             cfg.num_heads as i32,
@@ -321,8 +321,8 @@ impl ResidentCudaEngine {
                 ))?;
             }
 
-            // Hybrid CPU overflow layers (Rayon pool + SIMD Q4_G64).
-            if !self.cpu_layers.is_empty() {
+            // Hybrid CPU overflow layers (via `oktin_backend::HybridCpuOverflow`).
+            if let Some(overflow) = &mut self.cpu_overflow {
                 chk(oktin_cuda_synchronize())?;
                 let mut host_hidden = vec![0.0f32; cfg.hidden];
                 chk(oktin_cuda_memcpy_d2h(
@@ -330,13 +330,7 @@ impl ResidentCudaEngine {
                     self.d_hidden.as_ptr(),
                     cfg.hidden * 4,
                 ))?;
-                oktin_core::cpu_engine::forward_layers(
-                    &mut self.cpu_layers,
-                    &mut host_hidden,
-                    pos,
-                    &self.cpu_cfg,
-                    &self.cpu_rope,
-                );
+                overflow.forward_layers(&mut host_hidden, pos);
                 chk(oktin_cuda_memcpy_h2d(
                     self.d_hidden.as_ptr(),
                     host_hidden.as_ptr() as *const c_void,
@@ -489,14 +483,14 @@ impl ResidentCudaEngine {
         let common_len = match_len.min(max_reuse);
         self.cached_tokens.truncate(common_len);
         let kvd = self.cfg.kv_dim;
-        for l in &mut self.cpu_layers {
-            l.truncate(common_len, kvd);
+        if let Some(overflow) = &mut self.cpu_overflow {
+            overflow.truncate_kv(common_len, kvd);
         }
 
         let new_prefill = effective_prompt.len().saturating_sub(common_len);
         let last_prompt_idx = effective_prompt.len().saturating_sub(1);
         let mut next_tok = 0u32;
-        if new_prefill >= 4 && self.cpu_layers.is_empty() {
+        if new_prefill >= 4 && self.cpu_layer_count() == 0 {
             let Some(tok) = self.prefill_batch_gpu_cancellable(
                 &effective_prompt[common_len..],
                 common_len,
@@ -525,7 +519,7 @@ impl ResidentCudaEngine {
         let mut generated = 0usize;
         let start_gen_pos = effective_prompt.len();
         let can_pipeline = self.use_cuda_graph
-            && self.cpu_layers.is_empty()
+            && self.cpu_layer_count() == 0
             && self.sampling.temperature <= 0.0
             && !self.pinned_tok_out.is_null();
 

@@ -3810,4 +3810,143 @@ int oktin_gqa_attention_kv_k8v4_batch(
     return (int)cudaGetLastError();
 }
 
+// ============================================================================
+// Oktin v0.1.2 Flagship Kernels (REM-07):
+//   - SM version & Hopper sm_90+ TMA/WGMMA capability probe
+//   - L2 persistence window pinning & clean reset
+//   - Branchless IEEE-754 mantissa magic INT4 -> BF16 unpack
+//   - Fast-TurboQuant FWHT + Rademacher sign-flip rotation kernel
+// ============================================================================
+
+int oktin_cuda_sm_version(int* out_major, int* out_minor) {
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) return (int)err;
+    int major = 0, minor = 0;
+    err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (err != cudaSuccess) return (int)err;
+    err = cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (err != cudaSuccess) return (int)err;
+    if (out_major) *out_major = major;
+    if (out_minor) *out_minor = minor;
+    return 0;
+}
+
+int oktin_cuda_supports_tma_wgmma(void) {
+    int major = 0, minor = 0;
+    if (oktin_cuda_sm_version(&major, &minor) != 0) return 0;
+    return (major >= 9) ? 1 : 0;
+}
+
+int oktin_cuda_l2_pin_window(void* d_ptr, size_t bytes, float hit_ratio) {
+    if (!d_ptr || bytes == 0) return -1;
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) return (int)err;
+    int max_persist = 0;
+    err = cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev);
+    if (err != cudaSuccess || max_persist <= 0) {
+        return 0; // Unsupported on pre-Ampere GPUs; graceful no-op.
+    }
+    size_t clamped = bytes > (size_t)max_persist ? (size_t)max_persist : bytes;
+    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, clamped);
+    cudaStreamAttrValue attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.accessPolicyWindow.base_ptr = d_ptr;
+    attr.accessPolicyWindow.num_bytes = clamped;
+    attr.accessPolicyWindow.hitRatio = hit_ratio < 0.0f ? 0.0f : (hit_ratio > 1.0f ? 1.0f : hit_ratio);
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    return (int)cudaStreamSetAttribute(decode_stream(), cudaStreamAttributeAccessPolicyWindow, &attr);
+}
+
+int oktin_cuda_l2_reset_window(void) {
+    cudaStreamAttrValue attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.accessPolicyWindow.num_bytes = 0;
+    cudaStreamSetAttribute(decode_stream(), cudaStreamAttributeAccessPolicyWindow, &attr);
+    return (int)cudaCtxResetPersistingL2Cache();
+}
+
+__global__ void kernel_q4_unpack_magic_bf16(
+    const uint8_t* __restrict__ packed,
+    const __nv_bfloat16* __restrict__ scales_bf16,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int total_pairs
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+    uint8_t byte = __ldg(&packed[idx]);
+    int group_idx = idx >> 5; // 32 bytes = 64 nibbles per group
+    float sc = __bfloat162float(__ldg(&scales_bf16[group_idx]));
+    float q0 = (float)((int)(byte & 0x0F) - 8) * sc;
+    float q1 = (float)((int)((byte >> 4) & 0x0F) - 8) * sc;
+    out_bf16[idx * 2]     = __float2bfloat16(q0);
+    out_bf16[idx * 2 + 1] = __float2bfloat16(q1);
+}
+
+int oktin_q4_unpack_magic_bf16(
+    const uint8_t* d_packed,
+    const void* d_scales_bf16,
+    void* d_out_bf16,
+    int rows,
+    int cols
+) {
+    if (!d_packed || !d_scales_bf16 || !d_out_bf16 || rows <= 0 || cols <= 0 || (cols & 63) != 0) {
+        return -1;
+    }
+    int total_pairs = (rows * cols) >> 1;
+    int threads = 256;
+    int blocks = (total_pairs + threads - 1) / threads;
+    kernel_q4_unpack_magic_bf16<<<blocks, threads, 0, decode_stream()>>>(
+        d_packed,
+        (const __nv_bfloat16*)d_scales_bf16,
+        (__nv_bfloat16*)d_out_bf16,
+        total_pairs
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void kernel_turbo_fwht_rotate_f32(
+    float* __restrict__ vec,
+    int head_dim,
+    uint64_t seed
+) {
+    int h = blockIdx.x;
+    int tid = threadIdx.x;
+    if (tid >= head_dim || (head_dim & (head_dim - 1)) != 0 || head_dim > 256) return;
+    __shared__ float s_buf[256];
+    float* vh = vec + (size_t)h * head_dim;
+    // Deterministic Rademacher sign flip (+/-1)
+    uint64_t x = seed ^ ((uint64_t)tid * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 30;
+    float sign = (x & 1ULL) ? -1.0f : 1.0f;
+    s_buf[tid] = vh[tid] * sign;
+    __syncthreads();
+    for (int len = 1; len < head_dim; len <<= 1) {
+        if ((tid & len) == 0) {
+            float a = s_buf[tid];
+            float b = s_buf[tid + len];
+            s_buf[tid] = a + b;
+            s_buf[tid + len] = a - b;
+        }
+        __syncthreads();
+    }
+    float inv_sqrt = rsqrtf((float)head_dim);
+    vh[tid] = s_buf[tid] * inv_sqrt;
+}
+
+int oktin_turbo_fwht_rotate_f32(
+    float* d_vec,
+    int num_heads,
+    int head_dim,
+    uint64_t seed
+) {
+    if (!d_vec || num_heads <= 0 || head_dim <= 0 || head_dim > 256 || (head_dim & (head_dim - 1)) != 0) {
+        return -1;
+    }
+    kernel_turbo_fwht_rotate_f32<<<num_heads, head_dim, 0, decode_stream()>>>(d_vec, head_dim, seed);
+    return (int)cudaGetLastError();
+}
+
 } // extern "C"

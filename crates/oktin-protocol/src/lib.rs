@@ -1,7 +1,206 @@
-//! Pure stateless protocol DTOs, run receipts, and error types for Oktin.
+//! Pure stateless protocol DTOs, ZDR policy, error codes, run receipts, and zeroize helpers for Oktin.
 //! Zero dependencies on UI, daemon, or execution backends.
 
 use std::fmt;
+use std::sync::atomic::{compiler_fence, Ordering};
+
+/// Canonical default maximum output tokens across CLI, SDK, and protocol DTOs.
+pub const DEFAULT_MAX_TOKENS: usize = 512;
+
+/// Zero Data Retention (ZDR) operating mode.
+/// `Strict` is the unconditional default in Oktin v0.1.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZdrMode {
+    /// Default: zero `.kv` disk spill, zero `runs.jsonl`, zero cross-request prefix reuse, zeroize host buffers.
+    #[default]
+    Strict,
+    /// Max paranoia: Strict plus active device zero-fill and RAM-only caches.
+    Ephemeral,
+    /// Explicit opt-in performance mode allowing disk spill, telemetry, and tenant-salted prefix cache.
+    Standard,
+}
+
+impl ZdrMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Ephemeral => "ephemeral",
+            Self::Standard => "standard",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "ephemeral" => Some(Self::Ephemeral),
+            "standard" => Some(Self::Standard),
+            _ => None,
+        }
+    }
+}
+
+/// Resolved ZDR enforcement policy derived from [`ZdrMode`] and explicit opt-in flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZdrPolicy {
+    pub mode: ZdrMode,
+    pub allow_kv_spill: bool,
+    pub allow_runs_log: bool,
+    pub allow_prefix_cache: bool,
+    pub active_gpu_zeroize: bool,
+    pub mlock_request_bufs: bool,
+}
+
+impl Default for ZdrPolicy {
+    fn default() -> Self {
+        Self::strict()
+    }
+}
+
+impl ZdrPolicy {
+    /// Default strict ZDR policy: no disk KV spill, no `runs.jsonl`, no cross-request prefix cache.
+    pub const fn strict() -> Self {
+        Self {
+            mode: ZdrMode::Strict,
+            allow_kv_spill: false,
+            allow_runs_log: false,
+            allow_prefix_cache: false,
+            active_gpu_zeroize: false,
+            mlock_request_bufs: false,
+        }
+    }
+
+    /// Maximum-paranoia ephemeral ZDR policy with active device zeroization.
+    pub const fn ephemeral() -> Self {
+        Self {
+            mode: ZdrMode::Ephemeral,
+            allow_kv_spill: false,
+            allow_runs_log: false,
+            allow_prefix_cache: false,
+            active_gpu_zeroize: true,
+            mlock_request_bufs: true,
+        }
+    }
+
+    /// Constructs a policy from explicit flags, unconditionally forcing disk spill, telemetry,
+    /// and prefix cache off unless `mode == ZdrMode::Standard`.
+    pub const fn from_flags(
+        mode: ZdrMode,
+        allow_kv_spill: bool,
+        allow_runs_log: bool,
+        allow_prefix_cache: bool,
+        active_gpu_zeroize: bool,
+        mlock_request_bufs: bool,
+    ) -> Self {
+        let is_standard = matches!(mode, ZdrMode::Standard);
+        let is_ephemeral = matches!(mode, ZdrMode::Ephemeral);
+        Self {
+            mode,
+            allow_kv_spill: is_standard && allow_kv_spill,
+            allow_runs_log: is_standard && allow_runs_log,
+            allow_prefix_cache: is_standard && allow_prefix_cache,
+            active_gpu_zeroize: is_ephemeral || active_gpu_zeroize,
+            mlock_request_bufs: is_ephemeral || mlock_request_bufs,
+        }
+    }
+}
+
+/// Stable machine-readable error code taxonomy for embedders and HTTP/IPC gateways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCode {
+    ModelNotFound,
+    CacheCorrupt,
+    OutOfMemory,
+    VramExhausted,
+    BackendFallback,
+    UnsupportedArch,
+    InvalidRequest,
+    Cancelled,
+    ZdrPolicyBlock,
+    ThermalThrottle,
+    InternalError,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelNotFound => "MODEL_NOT_FOUND",
+            Self::CacheCorrupt => "CACHE_CORRUPT",
+            Self::OutOfMemory => "OUT_OF_MEMORY",
+            Self::VramExhausted => "VRAM_EXHAUSTED",
+            Self::BackendFallback => "BACKEND_FALLBACK",
+            Self::UnsupportedArch => "UNSUPPORTED_ARCH",
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::Cancelled => "CANCELLED",
+            Self::ZdrPolicyBlock => "ZDR_POLICY_BLOCK",
+            Self::ThermalThrottle => "THERMAL_THROTTLE",
+            Self::InternalError => "INTERNAL_ERROR",
+        }
+    }
+
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::OutOfMemory | Self::VramExhausted | Self::BackendFallback | Self::ThermalThrottle
+        )
+    }
+}
+
+/// Overwrites a byte slice with zeros using volatile writes and a compiler fence.
+#[inline]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid aligned mutable reference within the slice.
+        unsafe { std::ptr::write_volatile(b, 0u8) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Overwrites a `u32` token slice with zeros using volatile writes and a compiler fence.
+#[inline]
+pub fn zeroize_u32(buf: &mut [u32]) {
+    for v in buf.iter_mut() {
+        // SAFETY: `v` is a valid aligned mutable reference within the slice.
+        unsafe { std::ptr::write_volatile(v, 0u32) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Statistics accumulated during speculative decoding verification rounds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpeculativeStats {
+    pub rounds: usize,
+    pub proposed: usize,
+    pub accepted: usize,
+    pub emitted: usize,
+}
+
+impl SpeculativeStats {
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.proposed == 0 {
+            0.0
+        } else {
+            self.accepted as f64 / self.proposed as f64
+        }
+    }
+
+    pub fn avg_tokens_per_round(&self) -> f64 {
+        if self.rounds == 0 {
+            0.0
+        } else {
+            self.emitted as f64 / self.rounds as f64
+        }
+    }
+}
+
+/// Overwrites an `f32` activation/logit slice with zeros using volatile writes and a compiler fence.
+#[inline]
+pub fn zeroize_f32(buf: &mut [f32]) {
+    for v in buf.iter_mut() {
+        // SAFETY: `v` is a valid aligned mutable reference within the slice.
+        unsafe { std::ptr::write_volatile(v, 0.0f32) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// Request payload for a stateless inference call.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,7 +221,7 @@ impl Default for GenerateRequest {
             id: String::new(),
             model: String::new(),
             prompt: String::new(),
-            max_tokens: 256,
+            max_tokens: DEFAULT_MAX_TOKENS,
             temperature: 0.0,
             top_p: 1.0,
             deterministic: false,
@@ -278,5 +477,55 @@ mod tests {
     #[test]
     fn test_clean_debug_tags_preserves_leading_spaces() {
         assert_eq!(clean_debug_tags(" world<|im_end|>"), " world");
+    }
+
+    #[test]
+    fn test_zdr_policy_enforcement_and_error_codes() {
+        let strict = ZdrPolicy::default();
+        assert_eq!(strict.mode, ZdrMode::Strict);
+        assert!(!strict.allow_kv_spill);
+        assert!(!strict.allow_runs_log);
+        assert!(!strict.allow_prefix_cache);
+
+        // Even if caller passes true flags, Strict and Ephemeral force them off.
+        let forced = ZdrPolicy::from_flags(ZdrMode::Strict, true, true, true, false, false);
+        assert!(!forced.allow_kv_spill);
+        assert!(!forced.allow_runs_log);
+        assert!(!forced.allow_prefix_cache);
+
+        let eph = ZdrPolicy::from_flags(ZdrMode::Ephemeral, true, true, true, false, false);
+        assert!(!eph.allow_kv_spill);
+        assert!(!eph.allow_runs_log);
+        assert!(!eph.allow_prefix_cache);
+        assert!(eph.active_gpu_zeroize);
+        assert!(eph.mlock_request_bufs);
+
+        let std_opt = ZdrPolicy::from_flags(ZdrMode::Standard, true, true, true, false, false);
+        assert!(std_opt.allow_kv_spill);
+        assert!(std_opt.allow_runs_log);
+        assert!(std_opt.allow_prefix_cache);
+
+        assert_eq!(ErrorCode::ZdrPolicyBlock.as_str(), "ZDR_POLICY_BLOCK");
+        assert!(!ErrorCode::ZdrPolicyBlock.is_retryable());
+        assert!(ErrorCode::VramExhausted.is_retryable());
+        assert_eq!(ZdrMode::parse("strict"), Some(ZdrMode::Strict));
+        assert_eq!(ZdrMode::parse("ephemeral"), Some(ZdrMode::Ephemeral));
+        assert_eq!(ZdrMode::parse("standard"), Some(ZdrMode::Standard));
+        assert_eq!(ZdrMode::parse("unknown"), None);
+    }
+
+    #[test]
+    fn test_zeroize_helpers() {
+        let mut bytes = [0xAAu8; 16];
+        zeroize_bytes(&mut bytes);
+        assert!(bytes.iter().all(|&b| b == 0));
+
+        let mut toks = [42u32, 99, 1337];
+        zeroize_u32(&mut toks);
+        assert!(toks.iter().all(|&t| t == 0));
+
+        let mut logits = [1.5f32, -2.5, 3.25];
+        zeroize_f32(&mut logits);
+        assert!(logits.iter().all(|&v| v == 0.0));
     }
 }

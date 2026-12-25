@@ -132,6 +132,15 @@ pub trait ComputeBackend: Send + Sync {
     }
 }
 
+/// Host-side CPU overflow layer runner for hybrid GPU+CPU execution without coupling GPU
+/// backend crates to `oktin-core`.
+pub trait HybridCpuOverflow: Send + Sync {
+    fn layer_count(&self) -> usize;
+    fn forward_layers(&mut self, hidden: &mut [f32], pos: usize);
+    fn clear_kv(&mut self);
+    fn truncate_kv(&mut self, new_len: usize, kv_dim: usize);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

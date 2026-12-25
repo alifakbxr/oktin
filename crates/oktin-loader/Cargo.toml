@@ -7,3 +7,6 @@ description = "Zero-copy mmap model loader with native 32-byte header for Oktin"
 
 [dependencies]
 memmap2 = "0.9"
+
+[lints]
+workspace = true

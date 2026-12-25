@@ -56,20 +56,13 @@ pub unsafe extern "C" fn oktin_engine_load(
         }
     };
     let kv = if kv_mode.is_null() {
-        KvMode::Auto
+        KvMode::K8V4
     } else {
-        match CStr::from_ptr(kv_mode)
+        CStr::from_ptr(kv_mode)
             .to_str()
-            .unwrap_or("auto")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "bf16" => KvMode::Bf16,
-            "q8" => KvMode::Q8,
-            "k8v4" => KvMode::K8v4,
-            "turbo" => KvMode::Turbo,
-            _ => KvMode::Auto,
-        }
+            .ok()
+            .and_then(KvMode::parse)
+            .unwrap_or(KvMode::K8V4)
     };
 
     match OktinEngine::builder()

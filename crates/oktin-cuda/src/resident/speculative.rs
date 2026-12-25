@@ -203,7 +203,9 @@ impl ResidentCudaEngine {
                         cfg.rms_eps,
                     ))?;
                 }
-                if self.kv_quant == KvQuantMode::K8V4 || self.kv_quant == KvQuantMode::Turbo {
+                if self.kv_quant == oktin_protocol::KvMode::K8V4
+                    || self.kv_quant == oktin_protocol::KvMode::Turbo
+                {
                     chk(oktin_rope_kv_append_k8v4_batch(
                         sc.b_q.as_f32_ptr(),
                         sc.b_k.as_f32_ptr(),
@@ -233,7 +235,7 @@ impl ResidentCudaEngine {
                         cfg.head_dim as i32,
                         scale,
                     ))?;
-                } else if self.kv_quant == KvQuantMode::Q8 {
+                } else if self.kv_quant == oktin_protocol::KvMode::Q8 {
                     chk(oktin_rope_kv_append_q8_batch(
                         sc.b_q.as_f32_ptr(),
                         sc.b_k.as_f32_ptr(),
@@ -497,25 +499,12 @@ impl ResidentCudaEngine {
         eos_token_id: Option<u32>,
         draft_k: usize,
         mut on_token: F,
-    ) -> Result<
-        (
-            usize,
-            usize,
-            usize,
-            oktin_core::speculative::SpeculativeStats,
-        ),
-        CudaError,
-    >
+    ) -> Result<(usize, usize, usize, oktin_protocol::SpeculativeStats), CudaError>
     where
         F: FnMut(u32) -> bool,
     {
         if prompt_tokens.is_empty() || max_new_tokens == 0 {
-            return Ok((
-                0,
-                0,
-                0,
-                oktin_core::speculative::SpeculativeStats::default(),
-            ));
+            return Ok((0, 0, 0, oktin_protocol::SpeculativeStats::default()));
         }
         self.ensure_kv_allocated()?;
         draft.ensure_kv_allocated()?;
@@ -548,7 +537,7 @@ impl ResidentCudaEngine {
         draft.truncate_kv(common_len);
 
         let new_prefill = prompt_tokens.len().saturating_sub(common_len);
-        let mut prev_tok = if new_prefill >= 4 && self.cpu_layers.is_empty() {
+        let mut prev_tok = if new_prefill >= 4 && self.cpu_layer_count() == 0 {
             let first = self.prefill_batch_gpu(&prompt_tokens[common_len..], common_len)?;
             self.cached_tokens
                 .extend_from_slice(&prompt_tokens[common_len..]);
@@ -562,7 +551,7 @@ impl ResidentCudaEngine {
             }
             t
         };
-        if new_prefill >= 4 && draft.cpu_layers.is_empty() {
+        if new_prefill >= 4 && draft.cpu_layer_count() == 0 {
             let _ = draft.prefill_batch_gpu(&prompt_tokens[common_len..], common_len)?;
             draft
                 .cached_tokens
@@ -574,7 +563,7 @@ impl ResidentCudaEngine {
             }
         }
 
-        let mut stats = oktin_core::speculative::SpeculativeStats::default();
+        let mut stats = oktin_protocol::SpeculativeStats::default();
         let mut emitted = 0usize;
 
         // Emit first target token immediately.

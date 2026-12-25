@@ -15,7 +15,7 @@ impl ResidentCudaEngine {
         if !self.use_cuda_graph {
             return Ok(());
         }
-        if self.cpu_layers.is_empty() {
+        if self.cpu_layer_count() == 0 {
             if self.cuda_graph_exec.is_null() {
                 self.capture_decode_graph(true)?;
             }
@@ -42,7 +42,7 @@ impl ResidentCudaEngine {
         let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let d_params = self.d_params.as_ptr() as *const i32;
         let win = self.repetition_window.min(128);
-        let can_dp4a_hidden = cfg.hidden.is_multiple_of(64) && cfg.hidden <= 8192;
+        let can_dp4a_hidden = cfg.hidden.is_multiple_of(64);
         let can_dp4a_q = cfg.q_dim.is_multiple_of(64);
         let can_dp4a_inter = cfg.inter_dim.is_multiple_of(64);
 
@@ -249,7 +249,9 @@ impl ResidentCudaEngine {
                     ))?;
                 }
 
-                if self.kv_quant == KvQuantMode::K8V4 || self.kv_quant == KvQuantMode::Turbo {
+                if self.kv_quant == oktin_protocol::KvMode::K8V4
+                    || self.kv_quant == oktin_protocol::KvMode::Turbo
+                {
                     chk(oktin_rope_kv_append_k8v4_g(
                         self.d_q.as_f32_ptr(),
                         self.d_k.as_f32_ptr(),
@@ -313,7 +315,7 @@ impl ResidentCudaEngine {
                             cfg.q_dim as i32,
                         ))?;
                     }
-                } else if self.kv_quant == KvQuantMode::Q8 {
+                } else if self.kv_quant == oktin_protocol::KvMode::Q8 {
                     chk(oktin_rope_kv_append_q8_g(
                         self.d_q.as_f32_ptr(),
                         self.d_k.as_f32_ptr(),
@@ -1024,13 +1026,9 @@ impl ResidentCudaEngine {
             chk(oktin_cuda_stream_sync(self.decode_stream))?;
         }
 
-        oktin_core::cpu_engine::forward_layers(
-            &mut self.cpu_layers,
-            host_slice,
-            pos,
-            &self.cpu_cfg,
-            &self.cpu_rope,
-        );
+        if let Some(overflow) = &mut self.cpu_overflow {
+            overflow.forward_layers(host_slice, pos);
+        }
 
         if !compute_logits {
             return Ok(0);

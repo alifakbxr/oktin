@@ -10,3 +10,6 @@ default = []
 quant-e8p = []
 
 [dependencies]
+
+[lints]
+workspace = true
