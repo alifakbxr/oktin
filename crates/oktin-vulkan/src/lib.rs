@@ -46,6 +46,95 @@ mod runtime {
     const Q4_GEMV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4_gemv.spv"));
     const RMSNORM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
 
+    /// All 18 compiled Vulkan 1.3 FP64-free SPIR-V shader modules (canonical op parity).
+    pub const ALL_SPIRV_MODULES: &[(&str, &[u8])] = &[
+        ("q4_gemv", Q4_GEMV_SPV),
+        ("rmsnorm", RMSNORM_SPV),
+        (
+            "embed_lookup",
+            include_bytes!(concat!(env!("OUT_DIR"), "/embed_lookup.spv")),
+        ),
+        (
+            "residual_add_rmsnorm",
+            include_bytes!(concat!(env!("OUT_DIR"), "/residual_add_rmsnorm.spv")),
+        ),
+        (
+            "quantize_act_q8",
+            include_bytes!(concat!(env!("OUT_DIR"), "/quantize_act_q8.spv")),
+        ),
+        (
+            "gemm_prefill",
+            include_bytes!(concat!(env!("OUT_DIR"), "/gemm_prefill.spv")),
+        ),
+        (
+            "qkv_proj_fused",
+            include_bytes!(concat!(env!("OUT_DIR"), "/qkv_proj_fused.spv")),
+        ),
+        (
+            "swiglu_fused",
+            include_bytes!(concat!(env!("OUT_DIR"), "/swiglu_fused.spv")),
+        ),
+        (
+            "rope_apply",
+            include_bytes!(concat!(env!("OUT_DIR"), "/rope_apply.spv")),
+        ),
+        (
+            "kv_append",
+            include_bytes!(concat!(env!("OUT_DIR"), "/kv_append.spv")),
+        ),
+        (
+            "attention_decode",
+            include_bytes!(concat!(env!("OUT_DIR"), "/attention_decode.spv")),
+        ),
+        (
+            "attention_prefill",
+            include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill.spv")),
+        ),
+        (
+            "mla_absorb_kv",
+            include_bytes!(concat!(env!("OUT_DIR"), "/mla_absorb_kv.spv")),
+        ),
+        (
+            "moe_route_gather",
+            include_bytes!(concat!(env!("OUT_DIR"), "/moe_route_gather.spv")),
+        ),
+        (
+            "logits_proj",
+            include_bytes!(concat!(env!("OUT_DIR"), "/logits_proj.spv")),
+        ),
+        (
+            "rep_penalty",
+            include_bytes!(concat!(env!("OUT_DIR"), "/rep_penalty.spv")),
+        ),
+        (
+            "argmax_sample",
+            include_bytes!(concat!(env!("OUT_DIR"), "/argmax_sample.spv")),
+        ),
+        (
+            "device_sync_and_mem",
+            include_bytes!(concat!(env!("OUT_DIR"), "/device_sync_and_mem.spv")),
+        ),
+    ];
+
+    /// Computes device-resident KV cache byte budget across all layers for a given [`oktin_protocol::KvMode`].
+    pub fn kv_bytes_for_mode(
+        n_layers: usize,
+        seq_len: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        mode: oktin_protocol::KvMode,
+    ) -> usize {
+        let kv_dim = num_kv_heads * head_dim;
+        let per_layer = match mode {
+            oktin_protocol::KvMode::Bf16 => seq_len * kv_dim * 4,
+            oktin_protocol::KvMode::Q8 => seq_len * kv_dim * 2 + seq_len * num_kv_heads * 8,
+            oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
+                seq_len * kv_dim + seq_len * (kv_dim / 2) + seq_len * num_kv_heads * 8
+            }
+        };
+        n_layers * per_layer
+    }
+
     fn bytes_to_words(bytes: &[u8]) -> Vec<u32> {
         bytes
             .as_chunks::<4>()
@@ -80,7 +169,7 @@ mod runtime {
             let app_name = c"oktin";
             let app_info = vk::ApplicationInfo::default()
                 .application_name(app_name)
-                .application_version(vk::make_api_version(0, 0, 1, 1))
+                .application_version(vk::make_api_version(0, 0, 1, 2))
                 .api_version(vk::API_VERSION_1_3);
             let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
             let instance = unsafe { entry.create_instance(&create_info, None) }
@@ -835,8 +924,8 @@ mod runtime {
 
 #[cfg(feature = "vulkan")]
 pub use runtime::{
-    VulkanComputeDevice, VulkanResidentLayer, VulkanResidentModel, VulkanResidentWeight,
-    VulkanTransformerLayer, VulkanTransformerModel,
+    kv_bytes_for_mode, VulkanComputeDevice, VulkanResidentLayer, VulkanResidentModel,
+    VulkanResidentWeight, VulkanTransformerLayer, VulkanTransformerModel, ALL_SPIRV_MODULES,
 };
 
 #[cfg(test)]
@@ -953,5 +1042,26 @@ mod tests {
         let reports = oktin_backend::parity::run_reference_18op_oracle();
         assert_eq!(reports.len(), 18);
         assert!(reports.iter().all(|r| r.passed));
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn test_vulkan_all_18_spirv_shaders_valid() {
+        assert_eq!(ALL_SPIRV_MODULES.len(), 18);
+        for (name, bytes) in ALL_SPIRV_MODULES {
+            assert!(bytes.len() >= 20, "SPIR-V shader '{name}' too small");
+            let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(
+                magic, 0x0723_0203,
+                "SPIR-V shader '{name}' invalid magic: {magic:#x}"
+            );
+        }
+        let bf16 = kv_bytes_for_mode(4, 128, 2, 64, oktin_protocol::KvMode::Bf16);
+        let q8 = kv_bytes_for_mode(4, 128, 2, 64, oktin_protocol::KvMode::Q8);
+        let k8v4 = kv_bytes_for_mode(4, 128, 2, 64, oktin_protocol::KvMode::K8V4);
+        let turbo = kv_bytes_for_mode(4, 128, 2, 64, oktin_protocol::KvMode::Turbo);
+        assert!(q8 < bf16);
+        assert!(k8v4 < q8);
+        assert_eq!(turbo, k8v4);
     }
 }

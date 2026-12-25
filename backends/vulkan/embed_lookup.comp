@@ -1,0 +1,27 @@
+#version 450
+// Oktin embedding table lookup (Vulkan 1.3, strictly FP64-free).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint token_id;
+    uint hidden;
+    uint vocab;
+} pc;
+
+layout(std430, binding = 0) readonly buffer EmbedTable {
+    float table[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutVec {
+    float out_h[];
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.hidden) return;
+    if (pc.token_id >= pc.vocab) {
+        out_h[idx] = 0.0;
+        return;
+    }
+    out_h[idx] = table[pc.token_id * pc.hidden + idx];
+}

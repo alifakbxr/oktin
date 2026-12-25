@@ -232,7 +232,9 @@ impl ResidentCudaEngine {
                             cfg.rms_eps,
                         ))?;
                     }
-                    if self.kv_quant == KvQuantMode::K8V4 || self.kv_quant == KvQuantMode::Turbo {
+                    if self.kv_quant == oktin_protocol::KvMode::K8V4
+                        || self.kv_quant == oktin_protocol::KvMode::Turbo
+                    {
                         chk(oktin_rope_kv_append_k8v4_batch(
                             b_q.as_f32_ptr(),
                             b_k.as_f32_ptr(),
@@ -262,7 +264,7 @@ impl ResidentCudaEngine {
                             cfg.head_dim as i32,
                             scale,
                         ))?;
-                    } else if self.kv_quant == KvQuantMode::Q8 {
+                    } else if self.kv_quant == oktin_protocol::KvMode::Q8 {
                         chk(oktin_rope_kv_append_q8_batch(
                             b_q.as_f32_ptr(),
                             b_k.as_f32_ptr(),

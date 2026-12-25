@@ -80,6 +80,11 @@ pub fn save_microprobe_cache(
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let opt_f32 = |v: Option<f32>| match v {
         Some(x) if x.is_finite() => format!("{x:.3}"),

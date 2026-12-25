@@ -292,92 +292,6 @@ pub fn dot_i2s_row(packed_row: &[u8], row_scale: f32, x: &[f32]) -> f32 {
     sum * row_scale
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_i2s_ternary_add_sub_matvec() {
-        // Exact ternary weights {-1, 0, +1} should reconstruct identically
-        let out_dim = 2;
-        let in_dim = 8;
-        let weights = vec![
-            1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, // row 0
-            -1.0, 0.0, 1.0, -1.0, 1.0, 1.0, 0.0, -1.0, // row 1
-        ];
-        let x = vec![0.5, 1.0, 2.0, 0.25, -0.5, 3.0, 1.5, -1.0];
-        let m = I2SMatrix::from_f32(&weights, out_dim, in_dim).expect("i2s");
-        assert!(m.memory_bytes() < weights.len() * 4 / 2);
-        let y = m.matvec(&x);
-        // Row 0 dot = 0.5 - 1.0 + 0 + 0.25 - (-0.5) + 0 + 1.5 + (-1.0) = 0.75 (scaled by mean_abs=0.75)
-        assert!((y[0] - 0.75 * 0.75).abs() < 1e-4);
-        assert!((y[1] - (-0.5 + 2.0 - 0.25 - 0.5 + 3.0 + 1.0) * 0.75).abs() < 1e-4);
-    }
-
-    #[test]
-    fn test_q4_g64_roundtrip_and_matvec_accuracy() {
-        let out_dim = 4;
-        let in_dim = 128; // 2 groups per row
-        let mut raw_bf16 = Vec::with_capacity(out_dim * in_dim * 2);
-        let mut ref_f32 = Vec::with_capacity(out_dim * in_dim);
-
-        for r in 0..out_dim {
-            for c in 0..in_dim {
-                let val = (((r * 31 + c * 17) % 100) as f32 - 50.0) * 0.02;
-                let bf16 = (val.to_bits() >> 16) as u16;
-                raw_bf16.extend_from_slice(&bf16.to_le_bytes());
-                ref_f32.push(f32::from_bits((bf16 as u32) << 16));
-            }
-        }
-
-        let q4 = Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim).expect("quantize q4");
-        assert!(q4.memory_bytes() < raw_bf16.len() / 3);
-
-        let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.03).sin()).collect();
-        let out_q4 = q4.matvec(&x);
-
-        for r in 0..out_dim {
-            let expected: f32 = ref_f32[r * in_dim..(r + 1) * in_dim]
-                .iter()
-                .zip(x.iter())
-                .map(|(w, v)| w * v)
-                .sum();
-            let diff = (out_q4[r] - expected).abs();
-            assert!(
-                diff < 0.25,
-                "row {r}: q4={} expected={expected} diff={diff}",
-                out_q4[r]
-            );
-        }
-    }
-
-    #[test]
-    fn test_q4_g32_and_q8_0_roundtrip_accuracy() {
-        let out_dim = 2;
-        let in_dim = 128;
-        let weights: Vec<f32> = (0..out_dim * in_dim)
-            .map(|i| (((i * 29 + 7) % 100) as f32 - 50.0) * 0.02)
-            .collect();
-        let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.05).cos()).collect();
-
-        let q4_32 = Q4G32Matrix::from_f32(&weights, out_dim, in_dim).expect("q4_g32");
-        let q8 = Q8Matrix::from_f32(&weights, out_dim, in_dim).expect("q8_0");
-        assert!(q4_32.memory_bytes() < q8.memory_bytes());
-
-        let y4 = q4_32.matvec(&x);
-        let y8 = q8.matvec(&x);
-        for r in 0..out_dim {
-            let expected: f32 = weights[r * in_dim..(r + 1) * in_dim]
-                .iter()
-                .zip(x.iter())
-                .map(|(w, v)| w * v)
-                .sum();
-            assert!((y4[r] - expected).abs() < 0.25);
-            assert!((y8[r] - expected).abs() < 0.05);
-        }
-    }
-}
-
 /// Optional symmetric group-32 4-bit quantization (`Q4_G32`) for higher accuracy on small models.
 #[derive(Debug, Clone)]
 pub struct Q4G32Matrix {
@@ -512,5 +426,91 @@ impl Q8Matrix {
 
     pub fn memory_bytes(&self) -> usize {
         self.data.len() + self.scales.len() * 4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_i2s_ternary_add_sub_matvec() {
+        // Exact ternary weights {-1, 0, +1} should reconstruct identically
+        let out_dim = 2;
+        let in_dim = 8;
+        let weights = vec![
+            1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, // row 0
+            -1.0, 0.0, 1.0, -1.0, 1.0, 1.0, 0.0, -1.0, // row 1
+        ];
+        let x = vec![0.5, 1.0, 2.0, 0.25, -0.5, 3.0, 1.5, -1.0];
+        let m = I2SMatrix::from_f32(&weights, out_dim, in_dim).expect("i2s");
+        assert!(m.memory_bytes() < weights.len() * 4 / 2);
+        let y = m.matvec(&x);
+        // Row 0 dot = 0.5 - 1.0 + 0 + 0.25 - (-0.5) + 0 + 1.5 + (-1.0) = 0.75 (scaled by mean_abs=0.75)
+        assert!((y[0] - 0.75 * 0.75).abs() < 1e-4);
+        assert!((y[1] - (-0.5 + 2.0 - 0.25 - 0.5 + 3.0 + 1.0) * 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_q4_g64_roundtrip_and_matvec_accuracy() {
+        let out_dim = 4;
+        let in_dim = 128; // 2 groups per row
+        let mut raw_bf16 = Vec::with_capacity(out_dim * in_dim * 2);
+        let mut ref_f32 = Vec::with_capacity(out_dim * in_dim);
+
+        for r in 0..out_dim {
+            for c in 0..in_dim {
+                let val = (((r * 31 + c * 17) % 100) as f32 - 50.0) * 0.02;
+                let bf16 = (val.to_bits() >> 16) as u16;
+                raw_bf16.extend_from_slice(&bf16.to_le_bytes());
+                ref_f32.push(f32::from_bits((bf16 as u32) << 16));
+            }
+        }
+
+        let q4 = Q4Matrix::from_bf16_bytes(&raw_bf16, out_dim, in_dim).expect("quantize q4");
+        assert!(q4.memory_bytes() < raw_bf16.len() / 3);
+
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let out_q4 = q4.matvec(&x);
+
+        for r in 0..out_dim {
+            let expected: f32 = ref_f32[r * in_dim..(r + 1) * in_dim]
+                .iter()
+                .zip(x.iter())
+                .map(|(w, v)| w * v)
+                .sum();
+            let diff = (out_q4[r] - expected).abs();
+            assert!(
+                diff < 0.25,
+                "row {r}: q4={} expected={expected} diff={diff}",
+                out_q4[r]
+            );
+        }
+    }
+
+    #[test]
+    fn test_q4_g32_and_q8_0_roundtrip_accuracy() {
+        let out_dim = 2;
+        let in_dim = 128;
+        let weights: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| (((i * 29 + 7) % 100) as f32 - 50.0) * 0.02)
+            .collect();
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32) * 0.05).cos()).collect();
+
+        let q4_32 = Q4G32Matrix::from_f32(&weights, out_dim, in_dim).expect("q4_g32");
+        let q8 = Q8Matrix::from_f32(&weights, out_dim, in_dim).expect("q8_0");
+        assert!(q4_32.memory_bytes() < q8.memory_bytes());
+
+        let y4 = q4_32.matvec(&x);
+        let y8 = q8.matvec(&x);
+        for r in 0..out_dim {
+            let expected: f32 = weights[r * in_dim..(r + 1) * in_dim]
+                .iter()
+                .zip(x.iter())
+                .map(|(w, v)| w * v)
+                .sum();
+            assert!((y4[r] - expected).abs() < 0.25);
+            assert!((y8[r] - expected).abs() < 0.05);
+        }
     }
 }

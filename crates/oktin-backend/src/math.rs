@@ -103,6 +103,152 @@ pub fn swiglu_mul(gate: &[f32], up: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// Default repetition penalty applied across CPU, GPU, and Hybrid engines.
+pub const DEFAULT_REPETITION_PENALTY: f32 = 1.15;
+
+/// Sampling parameters shared by CPU, GPU, and Hybrid engines.
+/// When `temperature <= 0.0`, engines use deterministic greedy `argmax` (zero overhead).
+#[derive(Debug, Clone, Copy)]
+pub struct SamplingConfig {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repeat_penalty: f32,
+    pub seed: u64,
+    pub max_tokens: usize,
+}
+
+impl Default for SamplingConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 0.9,
+            top_k: 40,
+            repeat_penalty: DEFAULT_REPETITION_PENALTY,
+            seed: 42,
+            max_tokens: 512,
+        }
+    }
+}
+
+/// Deterministic Xorshift64* PRNG returning `u in [0, 1)`.
+#[inline]
+pub fn next_rand_f32(state: &mut u64) -> f32 {
+    let mut x = if *state == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        *state
+    };
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    ((v >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+/// Greedy argmax over `logits`, ignoring non-finite values.
+pub fn argmax_f32(logits: &[f32]) -> u32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_finite() && v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as u32
+}
+
+/// Samples a token ID from `logits` using greedy argmax (`temperature <= 0.0`)
+/// or temperature + top-k + top-p (nucleus) sampling.
+pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if cfg.temperature <= 0.0 {
+        return argmax_f32(logits);
+    }
+    let inv_t = 1.0 / cfg.temperature.max(1e-5);
+    let disable_topk = cfg.top_k == 0 || cfg.top_k >= logits.len();
+    let mut top: Vec<(usize, f32)> = if disable_topk {
+        let mut all: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &val)| val.is_finite().then_some((i, val)))
+            .collect();
+        if all.is_empty() {
+            return 0;
+        }
+        all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        all
+    } else {
+        let k = cfg.top_k.min(logits.len());
+        let mut buf: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
+        let mut min_in_top = f32::NEG_INFINITY;
+        for (i, &val) in logits.iter().enumerate() {
+            if !val.is_finite() {
+                continue;
+            }
+            if buf.len() < k {
+                buf.push((i, val));
+                if buf.len() == k {
+                    buf.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    min_in_top = buf[k - 1].1;
+                }
+            } else if val > min_in_top {
+                buf[k - 1] = (i, val);
+                let mut j = k - 1;
+                while j > 0 && buf[j].1 > buf[j - 1].1 {
+                    buf.swap(j, j - 1);
+                    j -= 1;
+                }
+                min_in_top = buf[k - 1].1;
+            }
+        }
+        if buf.is_empty() {
+            return 0;
+        }
+        if buf.len() < k {
+            buf.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        buf
+    };
+    let max_logit = top[0].1;
+    let mut probs: Vec<(usize, f32)> = Vec::with_capacity(top.len());
+    let mut sum = 0.0f32;
+    for (idx, val) in top.drain(..) {
+        let p = ((val - max_logit) * inv_t).exp();
+        sum += p;
+        probs.push((idx, p));
+    }
+    let inv_sum = 1.0 / sum.max(1e-12);
+    for (_, p) in &mut probs {
+        *p *= inv_sum;
+    }
+    let cutoff = cfg.top_p.clamp(0.01, 1.0);
+    let mut cum = 0.0f32;
+    let mut keep = 0usize;
+    for (_, p) in &probs {
+        cum += *p;
+        keep += 1;
+        if cum >= cutoff {
+            break;
+        }
+    }
+    probs.truncate(keep.max(1));
+    let renorm: f32 = probs.iter().map(|(_, p)| *p).sum();
+    let r = next_rand_f32(rng_state) * renorm;
+    let mut acc = 0.0f32;
+    for &(idx, p) in &probs {
+        acc += p;
+        if r <= acc {
+            return idx as u32;
+        }
+    }
+    probs[0].0 as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

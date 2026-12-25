@@ -23,6 +23,13 @@ pub fn print_usage() {
            status        Check daemon ping and loaded models\n\
            runs          Show recent stateless run telemetry (runs.jsonl)\n\
            parity        Run 18-op cross-backend Parity Oracle self-check\n\
+           bench         Run reproducible TTFT / decode TPS benchmark receipt\n\
+           zdr           Audit or purge Zero Data Retention posture\n\
+           health        Check daemon readiness (exit 0/1)\n\
+           monitor | top Lightweight live host & daemon telemetry\n\
+           metrics       Export Prometheus or JSON metrics\n\
+           cache         Inspect, verify, or clean local caches\n\
+           schema        Print JSON Schema for oktin-protocol types\n\
            help          Help about any command\n\n\
          Flags:\n\
            -v, --version Show version for oktin\n\
@@ -49,6 +56,11 @@ pub fn print_command_help(cmd: &str) -> bool {
                --socket <path>        Override Unix domain socket / IPC endpoint\n\
                --no-cache             Disable .oktin Q4 mmap cache\n\
                --verify-cache         Verify full payload FNV-1a checksum on .oktin open\n\
+               --zdr-mode <mode>      ZDR policy: strict | ephemeral | standard (default: strict)\n\
+               --allow-kv-spill       Permit disk .kv spill (standard mode only)\n\
+               --allow-runs-log       Permit runs.jsonl receipt log (standard mode only)\n\
+               --allow-prefix-cache   Permit cross-request prefix cache (standard mode only)\n\
+               --no-telemetry         Force runs.jsonl telemetry off\n\
                -h, --help             Show this help"
         }
         "run" => {
@@ -61,6 +73,11 @@ pub fn print_command_help(cmd: &str) -> bool {
                --quant <tier>                      Explicit quantization tier\n\
                --socket <path>                     Override IPC socket path\n\
                --verify-cache                      Verify full .oktin checksum on open\n\
+               --zdr-mode <mode>                   ZDR policy: strict | ephemeral | standard\n\
+               --allow-kv-spill                    Permit disk .kv spill (standard mode only)\n\
+               --allow-runs-log                    Permit runs.jsonl receipt log (standard mode only)\n\
+               --allow-prefix-cache                Permit cross-request prefix cache (standard mode only)\n\
+               --no-telemetry                      Force runs.jsonl telemetry off\n\
                -h, --help                          Show this help"
         }
         "pull" => {
@@ -182,6 +199,66 @@ pub fn print_command_help(cmd: &str) -> bool {
              Flags:\n\
                --all-backends   Report parity status across compiled backends\n\
                -h, --help       Show this help"
+        }
+        "zdr" => {
+            "Audit or purge Zero Data Retention (ZDR) posture and leftover .kv/runs files.\n\n\
+             Usage:\n  oktin zdr [--check] [--purge] [--json]\n\n\
+             Flags:\n\
+               --check    Report active ZDR policy and leftover files (default)\n\
+               --purge    Delete leftover .kv and runs.jsonl files\n\
+               --json     Emit machine-readable JSON\n\
+               -h, --help Show this help"
+        }
+        "health" => {
+            "Check daemon socket readiness (exit 0 when ready, 1 otherwise).\n\n\
+             Usage:\n  oktin health [--wait] [--timeout <secs>] [--socket <path>] [--json]\n\n\
+             Flags:\n\
+               --wait            Wait until socket becomes ready or times out\n\
+               --timeout <secs>  Wait timeout in seconds (default: 10)\n\
+               --socket <path>   Override IPC socket path\n\
+               --json            Emit machine-readable JSON\n\
+               -h, --help        Show this help"
+        }
+        "monitor" | "top" => {
+            "Lightweight headless stream of host/daemon memory, PSI, thermal, and trim level.\n\n\
+             Usage:\n  oktin monitor [--interval <ms>] [--once] [--json]\n\n\
+             Flags:\n\
+               --interval <ms>   Sample interval in milliseconds (default: 1000)\n\
+               --once            Print a single snapshot and exit\n\
+               --json            Emit machine-readable NDJSON\n\
+               -h, --help        Show this help"
+        }
+        "metrics" => {
+            "Export stateless runtime metrics in Prometheus or JSON format.\n\n\
+             Usage:\n  oktin metrics [--format <prometheus|json>]\n\n\
+             Flags:\n\
+               --format <fmt>   Output format (prometheus | json, default: prometheus)\n\
+               -h, --help       Show this help"
+        }
+        "cache" => {
+            "Inspect, verify, or clean local Oktin cache files (weights, PTX, hw_profile).\n\n\
+             Usage:\n  oktin cache <ls|info|verify|clean>\n\n\
+             Flags:\n\
+               -h, --help   Show this help"
+        }
+        "schema" => {
+            "Print JSON Schema for core oktin-protocol types (kv_mode, zdr_mode, error_code).\n\n\
+             Usage:\n  oktin schema\n\n\
+             Flags:\n\
+               -h, --help   Show this help"
+        }
+        "bench" => {
+            "Run a reproducible inference benchmark measuring TTFT and TTFT-excluded decode TPS.\n\n\
+             Usage:\n  oktin bench --model <name> [flags]\n\n\
+             Flags:\n\
+               --model <name>      Model name or path (required)\n\
+               --device <mode>     auto | gpu | cpu | hybrid (default: auto)\n\
+               --quant <tier>      q4 | bf16 (default: q4)\n\
+               --runs <n>          Number of measured iterations (default: 1)\n\
+               --prompt <text>     Custom benchmark prompt\n\
+               --socket <path>     Override IPC socket path\n\
+               --json              Emit machine-readable JSON receipt\n\
+               -h, --help          Show this help"
         }
         _ => return false,
     };

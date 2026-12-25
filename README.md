@@ -58,14 +58,20 @@ Or build locally with `./install.sh` (`--cpu` or `--cuda` to override auto-detec
 ```bash
 oktin doctor --reprobe                 # hardware profile + CPU bandwidth probe
 oktin parity --all-backends            # 18-op canonical Parity Oracle check
+oktin zdr --check --json               # audit Zero Data Retention posture
+oktin bench --model qwen2.5-coder-1.5b --device gpu --runs 3 --json
 oktin pull Qwen/Qwen2.5-3B-Instruct    # pull SafeTensors from Hugging Face
 oktin run Qwen/Qwen2.5-3B-Instruct "Explain Rust ownership."
 echo "Explain Rust ownership." | oktin # pipe stdin directly
-oktin runs --limit 20                  # stateless run telemetry (runs.jsonl)
+oktin runs --limit 20                  # stateless run telemetry (opt-in)
 oktin help serve                       # per-command --help
 ```
 
-Other commands: `serve`/`up`, `list`/`ls`, `ps`, `show`, `stop`/`unload`, `rm [--cache]`, `trim`, `mode <auto|shared|dedicated>`, `tune`, `eval-kl`, `calibrate`, `launch`, `status`.
+Other commands: `serve`/`up`, `list`/`ls`, `ps`, `show`, `stop`/`unload`, `rm [--cache]`, `trim`, `mode <auto|shared|dedicated>`, `tune`, `eval-kl`, `calibrate`, `launch`, `status`, `health`, `monitor`/`top`, `metrics`, `cache`, `schema`.
+
+**Zero Data Retention (ZDR) by default:** Oktin defaults to `--zdr-mode strict` (zero `.kv` disk spill, zero `runs.jsonl` writes, zero cross-request prefix reuse, volatile host buffer zeroization). Set `OKTIN_OFFLINE=1` to block all outbound pulls.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ZDR_POLICY.md`](docs/ZDR_POLICY.md), [`docs/EMBEDDER_GUIDE.md`](docs/EMBEDDER_GUIDE.md), and [`examples/wrappers/`](examples/wrappers/).
 
 ### HTTP Gateway (`oktin-edge`)
 

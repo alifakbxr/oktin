@@ -503,4 +503,31 @@ mod tests {
         assert_eq!(reports.len(), 18);
         assert!(reports.iter().all(|r| r.passed));
     }
+
+    #[test]
+    fn test_rocm_hip_kernel_symbol_parity() {
+        let src = include_str!("../../../backends/rocm/q4_gemv.hip");
+        let required_symbols = [
+            "oktin_hip_stream_create",
+            "oktin_hip_stream_destroy",
+            "oktin_hip_stream_sync",
+            "oktin_hip_set_active_stream",
+            "oktin_hip_embed_lookup",
+            "oktin_hip_residual_add_rmsnorm",
+            "oktin_hip_quantize_act_q8",
+            "oktin_hip_gemm_prefill",
+            "oktin_hip_qkv_proj_fused",
+            "oktin_hip_attention_prefill",
+            "oktin_hip_mla_absorb_kv",
+            "oktin_hip_moe_route_gather",
+            "oktin_hip_rep_penalty",
+            "oktin_hip_argmax_sample",
+        ];
+        for sym in required_symbols {
+            assert!(
+                src.contains(sym),
+                "missing HIP kernel symbol '{sym}' in backends/rocm/q4_gemv.hip"
+            );
+        }
+    }
 }

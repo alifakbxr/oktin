@@ -7,3 +7,6 @@ description = "Pure stateless BPE/SentencePiece tokenizer for Oktin (zero hardco
 
 [dependencies]
 oktin-loader = { path = "../oktin-loader" }
+
+[lints]
+workspace = true

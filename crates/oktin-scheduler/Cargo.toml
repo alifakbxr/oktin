@@ -6,3 +6,6 @@ license.workspace = true
 description = "Continuous-batching multi-tenant request scheduler with RAII slot cleanup for Oktin"
 
 [dependencies]
+
+[lints]
+workspace = true

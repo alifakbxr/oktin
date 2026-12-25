@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use oktin_hw::governor::GovernorMode as EngineGovernorMode;
+pub use oktin_protocol::{KvMode, ZdrMode, ZdrPolicy, DEFAULT_MAX_TOKENS};
 
 /// Target execution device policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,29 +30,6 @@ pub enum DevicePolicy {
     Vulkan,
     Metal,
     Rocm,
-}
-
-/// KV cache compression mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KvMode {
-    #[default]
-    Auto,
-    Bf16,
-    Q8,
-    K8v4,
-    Turbo,
-}
-
-impl KvMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Bf16 => "bf16",
-            Self::Q8 => "q8",
-            Self::K8v4 => "k8v4",
-            Self::Turbo => "turbo",
-        }
-    }
 }
 
 /// Sampling & execution parameters for a single generation call.
@@ -68,7 +46,7 @@ pub struct GenerateParams {
 impl Default for GenerateParams {
     fn default() -> Self {
         Self {
-            max_tokens: 256,
+            max_tokens: DEFAULT_MAX_TOKENS,
             temperature: 0.0,
             top_p: 1.0,
             repeat_penalty: 1.12,
@@ -85,6 +63,7 @@ pub struct OktinEngineBuilder {
     device: DevicePolicy,
     governor: GovernorMode,
     kv_quant: KvMode,
+    zdr: ZdrPolicy,
     max_seq: usize,
     use_q4: bool,
 }
@@ -95,10 +74,21 @@ impl OktinEngineBuilder {
             model_path: None,
             device: DevicePolicy::Auto,
             governor: GovernorMode::Auto,
-            kv_quant: KvMode::Auto,
+            kv_quant: KvMode::K8V4,
+            zdr: ZdrPolicy::strict(),
             max_seq: 2048,
             use_q4: true,
         }
+    }
+
+    pub fn zdr_mode(mut self, mode: ZdrMode) -> Self {
+        self.zdr = ZdrPolicy::from_flags(mode, false, false, false, false, false);
+        self
+    }
+
+    pub fn zdr_policy(mut self, policy: ZdrPolicy) -> Self {
+        self.zdr = policy;
+        self
     }
 
     pub fn model_path(mut self, path: impl AsRef<Path>) -> Self {
@@ -171,6 +161,7 @@ impl OktinEngineBuilder {
             device: self.device,
             governor: self.governor,
             kv_quant: self.kv_quant,
+            zdr: self.zdr,
             use_q4: self.use_q4,
             load_ms,
             hw: HardwareProfile::detect(),
@@ -188,6 +179,7 @@ pub struct OktinEngine {
     device: DevicePolicy,
     governor: GovernorMode,
     kv_quant: KvMode,
+    zdr: ZdrPolicy,
     use_q4: bool,
     load_ms: f64,
     hw: HardwareProfile,
@@ -220,6 +212,10 @@ impl OktinEngine {
 
     pub fn governor_mode(&self) -> GovernorMode {
         self.governor
+    }
+
+    pub fn zdr_policy(&self) -> ZdrPolicy {
+        self.zdr
     }
 
     /// Trims internal KV cache / scratch memory and returns bytes freed.
@@ -369,29 +365,43 @@ impl OktinEngine {
     }
 }
 
-/// Returns the default stateless run telemetry path (`~/.local/share/oktin/runs.jsonl`).
-pub fn default_runs_jsonl_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+/// Returns the default stateless run telemetry path (`$XDG_STATE_HOME/oktin/runs.jsonl` or `~/.local/state/oktin/runs.jsonl`).
+/// Returns `None` if no user-private state directory is available (never falls back to shared `/tmp`).
+pub fn default_runs_jsonl_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("oktin").join("runs.jsonl");
+            return Some(PathBuf::from(xdg).join("oktin").join("runs.jsonl"));
         }
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("oktin")
-            .join("runs.jsonl");
-    }
-    std::env::temp_dir().join("oktin-runs.jsonl")
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("oktin")
+                .join("runs.jsonl")
+        })
 }
 
 /// Appends a pure stateless [`RunReceipt`] line to `runs.jsonl` (zero prompt/chat text stored).
 pub fn append_run_receipt(path: &Path, receipt: &RunReceipt) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
     writeln!(f, "{}", receipt.to_json_line())
 }
 

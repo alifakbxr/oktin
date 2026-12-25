@@ -7,8 +7,8 @@ use crate::CudaError;
 impl ResidentCudaEngine {
     pub fn clear_kv(&mut self) {
         self.cached_tokens.clear();
-        for l in &mut self.cpu_layers {
-            l.clear();
+        if let Some(overflow) = &mut self.cpu_overflow {
+            overflow.clear_kv();
         }
     }
 
@@ -20,17 +20,17 @@ impl ResidentCudaEngine {
         }
         let cfg = &self.cfg;
         let (k_bytes, v_bytes, scale_bytes) = match self.kv_quant {
-            KvQuantMode::Bf16 => (
+            oktin_protocol::KvMode::Bf16 => (
                 cfg.max_seq * cfg.kv_dim * 2,
                 cfg.max_seq * cfg.kv_dim * 2,
                 0,
             ),
-            KvQuantMode::Q8 => (
+            oktin_protocol::KvMode::Q8 => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * cfg.num_kv_heads * 4,
             ),
-            KvQuantMode::K8V4 | KvQuantMode::Turbo => (
+            oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => (
                 cfg.max_seq * cfg.kv_dim,
                 cfg.max_seq * (cfg.kv_dim / 2),
                 cfg.max_seq * cfg.num_kv_heads * 4,
@@ -159,8 +159,8 @@ impl ResidentCudaEngine {
     pub fn truncate_kv(&mut self, new_len: usize) {
         self.cached_tokens.truncate(new_len);
         let kvd = self.cfg.kv_dim;
-        for l in &mut self.cpu_layers {
-            l.truncate(new_len, kvd);
+        if let Some(overflow) = &mut self.cpu_overflow {
+            overflow.truncate_kv(new_len, kvd);
         }
     }
 
@@ -272,7 +272,181 @@ impl oktin_backend::ComputeBackend for ResidentCudaEngine {
             active_kv_bytes: kv_bytes,
             weights_bytes: total.saturating_sub(kv_bytes),
             gpu_layers: self.layers.len(),
-            cpu_layers: self.cpu_layers.len(),
+            cpu_layers: self.cpu_layer_count(),
         }
     }
+}
+
+/// Multi-sequence GPU KV slot allocator binding `seq_id` -> isolated KV slot index.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone)]
+pub struct MultiSeqKvPool {
+    max_slots: usize,
+    slot_bytes: usize,
+    owners: Vec<Option<u64>>,
+}
+
+#[cfg(feature = "cuda")]
+impl MultiSeqKvPool {
+    pub fn new(max_slots: usize, slot_bytes: usize) -> Self {
+        let cap = max_slots.max(1);
+        Self {
+            max_slots: cap,
+            slot_bytes,
+            owners: vec![None; cap],
+        }
+    }
+
+    /// Allocates (or returns the existing) isolated KV slot index for `seq_id`.
+    pub fn allocate_slot(&mut self, seq_id: u64) -> Option<usize> {
+        if let Some(existing) = self.owners.iter().position(|&o| o == Some(seq_id)) {
+            return Some(existing);
+        }
+        let free = self.owners.iter().position(|o| o.is_none())?;
+        self.owners[free] = Some(seq_id);
+        Some(free)
+    }
+
+    /// Releases the KV slot owned by `seq_id`.
+    pub fn release_slot(&mut self, seq_id: u64) -> bool {
+        if let Some(idx) = self.owners.iter().position(|&o| o == Some(seq_id)) {
+            self.owners[idx] = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the byte offset into the contiguous GPU KV pool for `seq_id`.
+    pub fn slot_offset(&self, seq_id: u64) -> Option<usize> {
+        self.owners
+            .iter()
+            .position(|&o| o == Some(seq_id))
+            .map(|idx| idx * self.slot_bytes)
+    }
+
+    pub fn active_slots(&self) -> usize {
+        self.owners.iter().filter(|o| o.is_some()).count()
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    pub fn reset_all(&mut self) {
+        self.owners.fill(None);
+    }
+}
+
+/// Safe query for current CUDA compute capability `(major, minor)`.
+#[cfg(feature = "cuda")]
+pub fn cuda_sm_version() -> Result<(i32, i32), CudaError> {
+    let mut major = 0i32;
+    let mut minor = 0i32;
+    let rc = unsafe { ffi::oktin_cuda_sm_version(&mut major, &mut minor) };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok((major, minor))
+}
+
+/// Returns `true` when the active CUDA GPU is Hopper (`sm_90+`) or newer with TMA/WGMMA support.
+#[cfg(feature = "cuda")]
+pub fn cuda_supports_tma_wgmma() -> bool {
+    unsafe { ffi::oktin_cuda_supports_tma_wgmma() != 0 }
+}
+
+/// Resets the CUDA L2 persistence window.
+#[cfg(feature = "cuda")]
+pub fn cuda_l2_reset_window() -> Result<(), CudaError> {
+    let rc = unsafe { ffi::oktin_cuda_l2_reset_window() };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Pins a contiguous VRAM window in the GPU L2 cache (no-op on pre-Ampere GPUs).
+#[cfg(feature = "cuda")]
+pub fn cuda_l2_pin_window(buf: &DeviceBuf, hit_ratio: f32) -> Result<(), CudaError> {
+    let rc = unsafe { ffi::oktin_cuda_l2_pin_window(buf.as_ptr(), buf.bytes(), hit_ratio) };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(())
+}
+
+/// Unpacks Q4_G64 nibbles + BF16 scales into BF16 weights on GPU (branchless mantissa unpack).
+#[cfg(feature = "cuda")]
+pub fn q4_unpack_magic_bf16(
+    packed: &[u8],
+    scales_bf16: &[u16],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<u16>, CudaError> {
+    let d_p = DeviceBuf::upload_bytes(packed)?;
+    let s_bytes = unsafe {
+        std::slice::from_raw_parts(scales_bf16.as_ptr() as *const u8, scales_bf16.len() * 2)
+    };
+    let d_s = DeviceBuf::upload_bytes(s_bytes)?;
+    let out_elems = rows * cols;
+    let d_out = DeviceBuf::alloc(out_elems * 2)?;
+    let rc = unsafe {
+        ffi::oktin_q4_unpack_magic_bf16(
+            d_p.as_ptr() as *const u8,
+            d_s.as_ptr(),
+            d_out.as_ptr(),
+            rows as i32,
+            cols as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    let mut out_bytes = vec![0u8; out_elems * 2];
+    let rc = unsafe {
+        oktin_cuda_memcpy_d2h(
+            out_bytes.as_mut_ptr() as *mut c_void,
+            d_out.as_ptr(),
+            out_bytes.len(),
+        )
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    Ok(out_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect())
+}
+
+/// Applies in-place Fast-TurboQuant FWHT + Rademacher sign-flip rotation on GPU.
+/// Preserves L2 norm and inner products for KV cache quantization.
+#[cfg(feature = "cuda")]
+pub fn turbo_fwht_rotate_f32(
+    vec: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    seed: u64,
+) -> Result<(), CudaError> {
+    let raw = unsafe { std::slice::from_raw_parts(vec.as_ptr() as *const u8, vec.len() * 4) };
+    let d_v = DeviceBuf::upload_bytes(raw)?;
+    let rc = unsafe {
+        ffi::oktin_turbo_fwht_rotate_f32(d_v.as_f32_ptr(), num_heads as i32, head_dim as i32, seed)
+    };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    let mut out = vec![0u8; vec.len() * 4];
+    let rc =
+        unsafe { oktin_cuda_memcpy_d2h(out.as_mut_ptr() as *mut c_void, d_v.as_ptr(), out.len()) };
+    if rc != 0 {
+        return Err(CudaError::KernelError(rc));
+    }
+    for (dst, chunk) in vec.iter_mut().zip(out.as_chunks::<4>().0.iter()) {
+        *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    Ok(())
 }

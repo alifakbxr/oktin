@@ -6,3 +6,6 @@ license.workspace = true
 description = "Zero-dependency Unix Domain Socket (0600) and NDJSON v1 protocol for Oktin"
 
 [dependencies]
+
+[lints]
+workspace = true

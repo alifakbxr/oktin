@@ -47,6 +47,10 @@ fn test_strict_pure_engine_workspace_dag() {
             !deps_slice.contains("\"name\":\"oktin-daemon\""),
             "{crate_name} must not depend on oktin-daemon"
         );
+        assert!(
+            !deps_slice.contains("\"name\":\"oktin-core\""),
+            "{crate_name} must not depend on oktin-core"
+        );
     }
 
     let edge_marker = "\"name\":\"oktin-edge\"";

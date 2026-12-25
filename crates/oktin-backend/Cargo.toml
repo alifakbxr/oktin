@@ -7,3 +7,6 @@ description = "Unified ComputeBackend trait seam for CPU, CUDA, Vulkan, Metal, a
 
 [dependencies]
 oktin-protocol = { path = "../oktin-protocol" }
+
+[lints]
+workspace = true

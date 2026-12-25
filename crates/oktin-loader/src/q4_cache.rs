@@ -92,7 +92,7 @@ pub fn parse_q4_cache_bytes_with_options(
             "Invalid Q4 cache magic",
         ));
     }
-    let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    let version = read_u32_at(buf, 8)?;
     let (header_size, metadata) = match version {
         Q4_CACHE_VERSION_V1 => (Q4_CACHE_HEADER_SIZE_V1, Q4CacheMetadata::default()),
         Q4_CACHE_VERSION => {
@@ -102,11 +102,11 @@ pub fn parse_q4_cache_bytes_with_options(
                     "Truncated v2 Q4 cache header",
                 ));
             }
-            let hadamard_block = u16::from_le_bytes(buf[32..34].try_into().unwrap());
+            let hadamard_block = read_u16_at(buf, 32)?;
             let inverse_folded = buf[34] != 0;
-            let quant_recipe_version = u16::from_le_bytes(buf[36..38].try_into().unwrap());
-            let kl_mean = f32::from_le_bytes(buf[40..44].try_into().unwrap());
-            let ppl_delta = f32::from_le_bytes(buf[44..48].try_into().unwrap());
+            let quant_recipe_version = read_u16_at(buf, 36)?;
+            let kl_mean = f32::from_bits(read_u32_at(buf, 40)?);
+            let ppl_delta = f32::from_bits(read_u32_at(buf, 44)?);
             (
                 Q4_CACHE_HEADER_SIZE,
                 Q4CacheMetadata {
@@ -125,15 +125,15 @@ pub fn parse_q4_cache_bytes_with_options(
             ));
         }
     };
-    let count = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
-    let fp = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let count = read_u32_at(buf, 12)? as usize;
+    let fp = read_u64_at(buf, 16)?;
     if fp != expected_fingerprint {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Q4 cache source fingerprint mismatch",
         ));
     }
-    let expected_sum = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+    let expected_sum = read_u64_at(buf, 24)?;
     if verify_checksum {
         let actual_sum = fnv1a_64(&buf[header_size..]);
         if actual_sum != expected_sum {
@@ -373,26 +373,37 @@ pub fn compute_fingerprint(tag: &str, total_bytes: u64, tensor_count: u32) -> u6
     h
 }
 
+fn read_u16_at(buf: &[u8], offset: usize) -> io::Result<u16> {
+    let slice = buf
+        .get(offset..offset + 2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unexpected EOF reading u16"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_at(buf: &[u8], offset: usize) -> io::Result<u32> {
+    let slice = buf
+        .get(offset..offset + 4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unexpected EOF reading u32"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_at(buf: &[u8], offset: usize) -> io::Result<u64> {
+    let slice = buf
+        .get(offset..offset + 8)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unexpected EOF reading u64"))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
 fn read_u32(buf: &[u8], cursor: &mut usize) -> io::Result<u32> {
-    if *cursor + 4 > buf.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unexpected EOF reading u32",
-        ));
-    }
-    let v = u32::from_le_bytes(buf[*cursor..*cursor + 4].try_into().unwrap());
+    let v = read_u32_at(buf, *cursor)?;
     *cursor += 4;
     Ok(v)
 }
 
 fn read_u64(buf: &[u8], cursor: &mut usize) -> io::Result<u64> {
-    if *cursor + 8 > buf.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unexpected EOF reading u64",
-        ));
-    }
-    let v = u64::from_le_bytes(buf[*cursor..*cursor + 8].try_into().unwrap());
+    let v = read_u64_at(buf, *cursor)?;
     *cursor += 8;
     Ok(v)
 }

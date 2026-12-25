@@ -446,4 +446,21 @@ extern "C" {
         out_dim: i32,
         in_dim: i32,
     ) -> i32;
+    pub fn oktin_cuda_sm_version(out_major: *mut i32, out_minor: *mut i32) -> i32;
+    pub fn oktin_cuda_supports_tma_wgmma() -> i32;
+    pub fn oktin_cuda_l2_pin_window(d_ptr: *mut c_void, bytes: usize, hit_ratio: f32) -> i32;
+    pub fn oktin_cuda_l2_reset_window() -> i32;
+    pub fn oktin_q4_unpack_magic_bf16(
+        d_packed: *const u8,
+        d_scales_bf16: *const c_void,
+        d_out_bf16: *mut c_void,
+        rows: i32,
+        cols: i32,
+    ) -> i32;
+    pub fn oktin_turbo_fwht_rotate_f32(
+        d_vec: *mut f32,
+        num_heads: i32,
+        head_dim: i32,
+        seed: u64,
+    ) -> i32;
 }

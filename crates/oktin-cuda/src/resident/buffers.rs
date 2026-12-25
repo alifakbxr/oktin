@@ -325,10 +325,6 @@ pub struct ResidentLayerWeights {
     pub down_w: DeviceWeight,
 }
 
-/// Canonical KV cache compression mode re-exported from `oktin-protocol`.
-#[cfg(feature = "cuda")]
-pub use oktin_protocol::KvMode as KvQuantMode;
-
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone)]
 pub struct ResidentConfig {
@@ -345,29 +341,10 @@ pub struct ResidentConfig {
     pub max_seq: usize,
 }
 
-/// Host-side overflow layers in Hybrid CPU+GPU mode, powered by `oktin_core::cpu_engine`
-/// (persistent thread pool sized to physical cores + AVX2/FMA `Q4_G64` kernels).
+/// Sampling configuration and logit sampler re-exported from `oktin_backend::math`
+/// (zero dependency on `oktin-core`).
 #[cfg(feature = "cuda")]
-pub use oktin_core::cpu_engine::{
-    sample_logits, CpuLayer, CpuModelConfig, Rope as CpuRope, SamplingConfig,
-};
-
-#[cfg(feature = "cuda")]
-pub(super) fn to_cpu_cfg(cfg: &ResidentConfig) -> CpuModelConfig {
-    CpuModelConfig {
-        hidden: cfg.hidden,
-        q_dim: cfg.q_dim,
-        kv_dim: cfg.kv_dim,
-        inter_dim: cfg.inter_dim,
-        vocab: cfg.vocab,
-        num_heads: cfg.num_heads,
-        num_kv_heads: cfg.num_kv_heads,
-        head_dim: cfg.head_dim,
-        rms_eps: cfg.rms_eps,
-        rope_theta: cfg.rope_theta,
-        max_seq: cfg.max_seq,
-    }
-}
+pub use oktin_backend::math::{sample_logits, SamplingConfig};
 
 #[cfg(feature = "cuda")]
 pub(super) struct PrefillScratch {

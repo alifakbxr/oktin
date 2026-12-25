@@ -98,7 +98,6 @@ name = "oktin-cuda"
 version = "0.1.2"
 dependencies = [
  "oktin-backend",
- "oktin-core",
  "oktin-protocol",
  "oktin-scheduler",
  "rayon",

@@ -1,14 +1,13 @@
 # Changelog
 
-## [0.1.2] - 2026-12-24
+## [0.1.2] - 2026-12-25
 
 - Pure headless LLM inference engine: removed `oktin-tui`, `oktin-ctx`, `chat` subcommand, and interactive fallback (`117 -> 30` crates, **2.1 MB** binary).
-- Strict 4-layer DAG enforced by `crates/oktin-engine/tests/workspace_dag.rs`: added `oktin-protocol` (unified `KvMode`, `TrimLevel`, `RungMap`, `RunReceipt`), `oktin-backend` (18-op `CanonicalOp` + Parity Oracle + hardened `rope_apply`/`gqa_attention`), `oktin-quant`, `oktin-scheduler` (`hybrid_dp.rs`), `oktin-tokenizer`, `oktin-engine`, and `oktin-ffi` (`include/oktin.h`); decoupled `oktin-edge` from `oktin-daemon`.
-- Implemented `oktin_backend::ComputeBackend` across all 5 backends (`CpuResidentEngine`, `ResidentCudaEngine`, `RocmTransformerModel`, `MetalTransformerModel`, `VulkanTransformerModel`), unified `KvMode` across CUDA/protocol, and added generic `DaemonState::backend_engine` slot.
-- Split `crates/oktin-cuda/src/resident.rs` into 8 modules, replaced production `.unwrap()` with `CudaError`, added `libnvrtc.so` runtime probe & cache tests, and split `crates/oktin-daemon/src/main.rs` into `cli/{mod,help,launch,runs,parity}.rs`.
-- `oktin-hw` v2: fixed `io_uring_disabled` integer check, added `MicroArchCaps`, `cgroup v2/v1` limits, bounded CPU `microprobe.rs`, 10 fallback ladders (`plan.rs`), live `BackendKind` probing, and budget-driven adaptive KV guard.
-- Hardened poisoned-mutex recovery in `oktin-scheduler`, `oktin-edge`, and `oktin-core`; added Chaos Tests 01–10, per-backend `ParityOracle` tests, expanded `oktin-tokenizer`/`oktin-ffi` tests, and standalone `[workspace]` in `fuzz/Cargo.toml`.
-- CLI: added per-command `--help`, `--verify-cache`, `oktin runs`, `oktin parity --all-backends`, `oktin doctor --reprobe`, and stateless `runs.jsonl` receipts.
+- Strict 4-layer DAG enforced by `crates/oktin-engine/tests/workspace_dag.rs` (including blocking `backend -> oktin-core`): added `oktin-protocol` (unified `KvMode`, `ZdrMode`, `ZdrPolicy`, `ErrorCode`, `SpeculativeStats`, `TrimLevel`, `RungMap`, `RunReceipt`, volatile zeroizers), `oktin-backend` (18-op `CanonicalOp` + Parity Oracle + `HybridCpuOverflow` trait + `SamplingConfig`/`sample_logits`), `oktin-quant`, `oktin-scheduler` (`hybrid_dp.rs`), `oktin-tokenizer`, `oktin-engine`, and `oktin-ffi` (`include/oktin.h`); decoupled `oktin-edge` from `oktin-daemon` and `oktin-cuda` from `oktin-core`.
+- 18/18 cross-vendor shader/kernel parity: Vulkan 1.3 (18 FP64-free SPIR-V shaders validated by `glslangValidator`), AMD ROCm/HIP (18 ops + explicit `hipStream_t` + online softmax), Apple Silicon Metal MSL (18 ops + `hasUnifiedMemory` guard), and CUDA flagship kernels (`libnvrtc.so` in-memory `dlsym` JIT, `oktin_turbo_fwht_rotate_f32`, `oktin_cuda_l2_pin_window`/`reset`, `oktin_q4_unpack_magic_bf16`, `oktin_cuda_sm_version`/`supports_tma_wgmma`, `MultiSeqKvPool`).
+- ZDR-by-default (`ZdrMode::Strict`): `cold_dir = None`, `runs.jsonl` gated behind `--zdr-mode standard --allow-runs-log`, `allow_prefix_cache` enforced inside `TransformerEngine`, `OKTIN_OFFLINE=1` network guard, no `/tmp` fallback, and `crates/oktin-engine/tests/zdr_canary.rs`.
+- Modularized codebase (`helpers.rs`, `safetensors.rs`, `math_ops.rs`, `tests.rs`, `cpu_engine/{cpu_pool,cpu_resident}.rs`, `dispatch.rs`, `cli/{doctor,models,bench,zdr,health,monitor,metrics,cache,schema,parity,runs,launch,help}.rs`), zero runtime `.unwrap()`/`.expect()`, and `[workspace.lints.clippy]` (`todo = "deny"`, `unimplemented = "deny"`).
+- Added NVML/RAPL power & thermal telemetry (`crates/oktin-hw/src/power.rs`), `oktin bench [--soak N] --json`, `zdr`, `health`, `monitor`/`top`, `metrics`, `cache`, `schema`, `docs/{ARCHITECTURE,ZDR_POLICY,EMBEDDER_GUIDE}.md`, and `examples/wrappers/*`.
 
 ## [0.1.1] - 2026-12-22
 
