@@ -103,40 +103,6 @@ pub fn swiglu_mul(gate: &[f32], up: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_rope_norm_preserving_and_guards() {
-        let mut x = vec![1.0f32, 0.5, -0.25, 0.75, 0.3, -0.6, 0.2, 0.9];
-        let orig_norm_sq: f32 = x.iter().map(|v| v * v).sum();
-        rope_apply(&mut x, 2, 4, 7, 10000.0);
-        let new_norm_sq: f32 = x.iter().map(|v| v * v).sum();
-        assert!((orig_norm_sq - new_norm_sq).abs() < 1e-4);
-
-        // Edge guards must not panic or produce NaN
-        let mut empty: Vec<f32> = Vec::new();
-        rope_apply(&mut empty, 2, 0, 5, 10000.0);
-        rope_apply(&mut x, 2, 4, 5, 0.0);
-        rope_apply(&mut x, 2, 4, 5, f32::NAN);
-        assert!(x.iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
-    fn test_gqa_attention_edge_guards_and_single_token() {
-        assert!(gqa_attention(&[], &[], &[], 0, 0, 0, 0).is_empty());
-        assert_eq!(gqa_attention(&[1.0], &[], &[], 1, 1, 1, 1), vec![0.0]);
-        let q = vec![0.5, -0.5, 0.25, 0.75];
-        let k = vec![0.5, -0.5, 0.25, 0.75];
-        let v = vec![1.0, 2.0, 3.0, 4.0];
-        let out = gqa_attention(&q, &k, &v, 1, 1, 4, 1);
-        for (a, b) in out.iter().zip(v.iter()) {
-            assert!((a - b).abs() < 1e-5);
-        }
-    }
-}
-
 /// Default repetition penalty applied across CPU, GPU, and Hybrid engines.
 pub const DEFAULT_REPETITION_PENALTY: f32 = 1.15;
 
@@ -281,4 +247,38 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
         }
     }
     probs[0].0 as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rope_norm_preserving_and_guards() {
+        let mut x = vec![1.0f32, 0.5, -0.25, 0.75, 0.3, -0.6, 0.2, 0.9];
+        let orig_norm_sq: f32 = x.iter().map(|v| v * v).sum();
+        rope_apply(&mut x, 2, 4, 7, 10000.0);
+        let new_norm_sq: f32 = x.iter().map(|v| v * v).sum();
+        assert!((orig_norm_sq - new_norm_sq).abs() < 1e-4);
+
+        // Edge guards must not panic or produce NaN
+        let mut empty: Vec<f32> = Vec::new();
+        rope_apply(&mut empty, 2, 0, 5, 10000.0);
+        rope_apply(&mut x, 2, 4, 5, 0.0);
+        rope_apply(&mut x, 2, 4, 5, f32::NAN);
+        assert!(x.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_gqa_attention_edge_guards_and_single_token() {
+        assert!(gqa_attention(&[], &[], &[], 0, 0, 0, 0).is_empty());
+        assert_eq!(gqa_attention(&[1.0], &[], &[], 1, 1, 1, 1), vec![0.0]);
+        let q = vec![0.5, -0.5, 0.25, 0.75];
+        let k = vec![0.5, -0.5, 0.25, 0.75];
+        let v = vec![1.0, 2.0, 3.0, 4.0];
+        let out = gqa_attention(&q, &k, &v, 1, 1, 4, 1);
+        for (a, b) in out.iter().zip(v.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
 }
