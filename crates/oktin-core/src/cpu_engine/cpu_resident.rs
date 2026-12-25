@@ -9,6 +9,7 @@ pub struct CpuResidentEngine {
     pub layers: Vec<CpuLayer>,
     rope: Rope,
     cached_tokens: Vec<u32>,
+    logits_scratch: Vec<f32>,
     pub repetition_penalty: f32,
     pub repetition_window: usize,
     pub sampling: SamplingConfig,
@@ -134,6 +135,7 @@ impl CpuResidentEngine {
             layers,
             rope,
             cached_tokens: Vec::new(),
+            logits_scratch: Vec::new(),
             repetition_penalty: DEFAULT_REPETITION_PENALTY,
             repetition_window: DEFAULT_REPETITION_WINDOW,
             sampling: SamplingConfig::default(),
@@ -267,21 +269,23 @@ impl CpuResidentEngine {
             &self.final_norm,
             self.cfg.rms_eps,
         ))];
-        let mut logits = vec![0.0f32; self.cfg.vocab];
+        if self.logits_scratch.len() != self.cfg.vocab {
+            self.logits_scratch.resize(self.cfg.vocab, 0.0);
+        }
         self.lm_head
             .as_ref()
             .unwrap_or(&self.embed)
-            .matmul(&normed, &mut logits);
+            .matmul(&normed, &mut self.logits_scratch);
         if self.repetition_penalty > 1.0 {
             let win = self.repetition_window;
             let start = self.cached_tokens.len().saturating_sub(win);
             apply_repetition_penalty(
-                &mut logits,
+                &mut self.logits_scratch,
                 &self.cached_tokens[start..],
                 self.repetition_penalty,
             );
         }
-        sample_logits(&logits, &self.sampling, &mut self.rng_state)
+        sample_logits(&self.logits_scratch, &self.sampling, &mut self.rng_state)
     }
 
     /// Streams greedy tokens with longest-common-prefix KV reuse.
@@ -581,15 +585,17 @@ mod tests {
 
         // BitNet b1.58: refuse dense model cleanly, accept native ternary
         let packed = crate::bitnet_158::pack_ternary_2bit(&[1, -1, 0, 1]);
-        assert!(CpuResidentEngine::run_ternary_matvec_checked(
-            "Qwen2ForCausalLM",
-            &packed,
-            &[1.0, 2.0, 3.0, 4.0],
-            1,
-            4,
-            1.0,
-        )
-        .is_err());
+        assert!(
+            CpuResidentEngine::run_ternary_matvec_checked(
+                "Qwen2ForCausalLM",
+                &packed,
+                &[1.0, 2.0, 3.0, 4.0],
+                1,
+                4,
+                1.0,
+            )
+            .is_err()
+        );
         let y = CpuResidentEngine::run_ternary_matvec_checked(
             "BitNetForCausalLM",
             &packed,

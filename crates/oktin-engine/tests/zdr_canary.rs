@@ -1,6 +1,6 @@
 //! ZDR Canary & Default-Strict Policy verification tests.
 
-use oktin_protocol::{zeroize_bytes, zeroize_f32, zeroize_u32, ErrorCode, ZdrMode, ZdrPolicy};
+use oktin_protocol::{ErrorCode, ZdrMode, ZdrPolicy, zeroize_bytes, zeroize_f32, zeroize_u32};
 use std::fs;
 use std::path::PathBuf;
 

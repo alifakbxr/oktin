@@ -2,10 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 
 fn cache_root() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("oktin");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("oktin");
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return PathBuf::from(home).join(".cache").join("oktin");

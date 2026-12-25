@@ -180,12 +180,14 @@ pub(crate) fn decode_tensor_f32(
                 .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect())
         }
-        TensorDtype::Q8_0 | TensorDtype::Q4_0 | TensorDtype::Int4Awq | TensorDtype::Int4Gptq | TensorDtype::MlxQ4 => {
-            Err(EngineError::ModelSliceError(format!(
-                "tensor '{}' uses raw quantized dtype {:?} without group scales in TransformerEngine fallback; load via resident CPU/CUDA engine",
-                entry.name, entry.dtype
-            )))
-        }
+        TensorDtype::Q8_0
+        | TensorDtype::Q4_0
+        | TensorDtype::Int4Awq
+        | TensorDtype::Int4Gptq
+        | TensorDtype::MlxQ4 => Err(EngineError::ModelSliceError(format!(
+            "tensor '{}' uses raw quantized dtype {:?} without group scales in TransformerEngine fallback; load via resident CPU/CUDA engine",
+            entry.name, entry.dtype
+        ))),
     }
 }
 

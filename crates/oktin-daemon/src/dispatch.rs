@@ -13,22 +13,22 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             if let Ok(mut engine_guard) = state.engine.lock() {
                 engine_guard.clear_session_kv();
             }
-            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
-                if let Some(ref mut ce) = *cq {
-                    ce.clear_kv();
-                }
+            if let Ok(mut cq) = state.cpu_q4_engine.lock()
+                && let Some(ref mut ce) = *cq
+            {
+                ce.clear_kv();
             }
             #[cfg(feature = "cuda")]
             {
-                if let Ok(mut cg) = state.cuda_engine.lock() {
-                    if let Some(ref mut ce) = *cg {
-                        ce.clear_kv();
-                    }
+                if let Ok(mut cg) = state.cuda_engine.lock()
+                    && let Some(ref mut ce) = *cg
+                {
+                    ce.clear_kv();
                 }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
-                    if let Some(ref mut de) = *dg {
-                        de.clear_kv();
-                    }
+                if let Ok(mut dg) = state.draft_cuda_engine.lock()
+                    && let Some(ref mut de) = *dg
+                {
+                    de.clear_kv();
                 }
             }
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
@@ -43,22 +43,22 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 }
                 engine_guard.clear_session_kv();
             }
-            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
-                if let Some(ref mut ce) = *cq {
-                    ce.clear_kv();
-                }
+            if let Ok(mut cq) = state.cpu_q4_engine.lock()
+                && let Some(ref mut ce) = *cq
+            {
+                ce.clear_kv();
             }
             #[cfg(feature = "cuda")]
             {
-                if let Ok(mut cg) = state.cuda_engine.lock() {
-                    if let Some(ref mut ce) = *cg {
-                        reclaimed_bytes += ce.trim_memory();
-                    }
+                if let Ok(mut cg) = state.cuda_engine.lock()
+                    && let Some(ref mut ce) = *cg
+                {
+                    reclaimed_bytes += ce.trim_memory();
                 }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
-                    if let Some(ref mut de) = *dg {
-                        reclaimed_bytes += de.trim_memory();
-                    }
+                if let Ok(mut dg) = state.draft_cuda_engine.lock()
+                    && let Some(ref mut de) = *dg
+                {
+                    reclaimed_bytes += de.trim_memory();
                 }
             }
             let _ = write_ndjson_line(writer, &oktin_ipc::format_trimmed(&req.id, reclaimed_bytes));
@@ -160,22 +160,22 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
             if let Some(jm) = req_json_mode {
                 state.json_mode.store(jm, Ordering::SeqCst);
             }
-            if let Ok(mut cq) = state.cpu_q4_engine.lock() {
-                if let Some(ref mut ce) = *cq {
-                    ce.set_sampling(cfg);
-                }
+            if let Ok(mut cq) = state.cpu_q4_engine.lock()
+                && let Some(ref mut ce) = *cq
+            {
+                ce.set_sampling(cfg);
             }
             #[cfg(feature = "cuda")]
             {
-                if let Ok(mut cg) = state.cuda_engine.lock() {
-                    if let Some(ref mut ce) = *cg {
-                        ce.set_sampling(cfg);
-                    }
+                if let Ok(mut cg) = state.cuda_engine.lock()
+                    && let Some(ref mut ce) = *cg
+                {
+                    ce.set_sampling(cfg);
                 }
-                if let Ok(mut dg) = state.draft_cuda_engine.lock() {
-                    if let Some(ref mut de) = *dg {
-                        de.set_sampling(cfg);
-                    }
+                if let Ok(mut dg) = state.draft_cuda_engine.lock()
+                    && let Some(ref mut de) = *dg
+                {
+                    de.set_sampling(cfg);
                 }
             }
             let _ = write_ndjson_line(writer, &format_pong(&req.id));
@@ -279,33 +279,34 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                 #[cfg(feature = "cuda")]
                 {
                     let avail_ram_mb = oktin_hw::available_ram_mb();
-                    if let Ok(mut cg) = state.cuda_engine.lock() {
-                        if let Some(ref mut ce) = *cg {
-                            if avail_ram_mb < 512 {
-                                let freed = ce.trim_memory();
-                                eprintln!(
-                                    "[pressure] low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB KV/scratch",
-                                    freed as f64 / (1024.0 * 1024.0)
-                                );
-                            }
-                            ce.set_governor_hints(
-                                state.live_prefill_chunk.load(Ordering::Relaxed),
-                                state.live_yield_ms.load(Ordering::Relaxed),
+                    if let Ok(mut cg) = state.cuda_engine.lock()
+                        && let Some(ref mut ce) = *cg
+                    {
+                        if avail_ram_mb < 512 {
+                            let freed = ce.trim_memory();
+                            eprintln!(
+                                "[pressure] low host RAM ({avail_ram_mb} MB available); auto-trimmed {:.1} MiB KV/scratch",
+                                freed as f64 / (1024.0 * 1024.0)
                             );
-                            let mut ttft_ms: u64 = 0;
-                            let mut first = true;
-                            let mut cancelled = false;
-                            let max_new = ce.sampling.max_tokens.clamp(1, 2048);
-                            let mut draft_guard = if ce.sampling.temperature <= 0.0 {
-                                state.draft_cuda_engine.lock().ok()
-                            } else {
-                                None
-                            };
-                            let gpu_res = if let Some(draft) =
-                                draft_guard.as_mut().and_then(|g| g.as_mut())
-                            {
-                                let draft_k = state.speculative_k.load(Ordering::SeqCst);
-                                ce.generate_speculative_stream(
+                        }
+                        ce.set_governor_hints(
+                            state.live_prefill_chunk.load(Ordering::Relaxed),
+                            state.live_yield_ms.load(Ordering::Relaxed),
+                        );
+                        let mut ttft_ms: u64 = 0;
+                        let mut first = true;
+                        let mut cancelled = false;
+                        let max_new = ce.sampling.max_tokens.clamp(1, 2048);
+                        let mut draft_guard = if ce.sampling.temperature <= 0.0 {
+                            state.draft_cuda_engine.lock().ok()
+                        } else {
+                            None
+                        };
+                        let gpu_res = if let Some(draft) =
+                            draft_guard.as_mut().and_then(|g| g.as_mut())
+                        {
+                            let draft_k = state.speculative_k.load(Ordering::SeqCst);
+                            ce.generate_speculative_stream(
                                     draft,
                                     &token_ids,
                                     max_new,
@@ -346,188 +347,99 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                                     }
                                     (c, p, o)
                                 })
-                            } else {
-                                ce.generate_stream_with_cancel(
-                                    &token_ids,
-                                    max_new,
-                                    eos_id,
-                                    &mut || cancel_flag.load(Ordering::SeqCst),
-                                    |tok_id| {
-                                        if cancel_flag.load(Ordering::SeqCst) {
-                                            cancelled = true;
-                                            return false;
-                                        }
-                                        if first {
-                                            ttft_ms = started.elapsed().as_millis() as u64;
-                                            first = false;
-                                        }
-                                        let piece = if let Some(tok) = &state.tokenizer {
-                                            tok.decode(&[tok_id])
-                                        } else {
-                                            format!("<tok{tok_id}> ")
-                                        };
-                                        emit_delta_checked(
-                                            writer,
-                                            &req.id,
-                                            &piece,
-                                            &mut json_constraint,
-                                        )
-                                    },
-                                )
-                            };
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                cancelled = true;
-                            }
-                            state.unregister_request(&req.id);
-                            if cancelled {
-                                let _ =
-                                    write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
-                                return;
-                            }
-                            match gpu_res {
-                                Ok((cached_tokens, _new_prefill, output_tokens)) => {
-                                    let total_s = started.elapsed().as_secs_f32();
-                                    let total_ms = (total_s * 1000.0) as f64;
-                                    let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
-                                    let kv_hit_pct = if token_ids.is_empty() {
-                                        0.0
-                                    } else {
-                                        (cached_tokens as f64 / token_ids.len() as f64) * 100.0
-                                    };
-                                    append_daemon_run_receipt(
-                                        &state.zdr,
-                                        RunReceipt {
-                                            ts_unix_ms: std::time::SystemTime::now()
-                                                .duration_since(std::time::UNIX_EPOCH)
-                                                .map(|d| d.as_millis() as u64)
-                                                .unwrap_or(0),
-                                            model: req.model.clone().unwrap_or_default(),
-                                            quant: "Q4_G64".to_string(),
-                                            kv_mode: "k8v4".to_string(),
-                                            backend: "cuda".to_string(),
-                                            prompt_tokens: token_ids.len(),
-                                            cached_tokens,
-                                            output_tokens,
-                                            load_ms: 0.0,
-                                            ttft_ms: ttft_ms as f64,
-                                            decode_ms,
-                                            decode_tps: RunReceipt::compute_decode_tps(
-                                                output_tokens,
-                                                total_s,
-                                                ttft_ms,
-                                            )
-                                                as f64,
-                                            kv_hit_pct,
-                                            rss_mb: 0,
-                                            vram_mb: 0,
-                                            stop_reason: "completed".to_string(),
-                                        },
-                                    );
-                                    let _ = write_ndjson_line(
-                                        writer,
-                                        &format_done(
-                                            &req.id,
-                                            TokenUsage {
-                                                prompt_tokens: token_ids.len() as u64,
-                                                cached_tokens: cached_tokens as u64,
-                                                output_tokens: output_tokens as u64,
-                                                ttft_ms,
-                                            },
-                                        ),
-                                    );
-                                }
-                                Err(err) => {
-                                    let _ = write_ndjson_line(
-                                        writer,
-                                        &format_error(&req.id, "cuda_error", &err.to_string()),
-                                    );
-                                }
-                            }
-                            return;
-                        }
-                    }
-                }
-
-                if let Ok(mut bg) = state.backend_engine.lock() {
-                    if let Some(ref mut be) = *bg {
-                        let mut output_tokens: usize = 0;
-                        let mut cancelled = false;
-                        match be.prefill(&token_ids) {
-                            Ok(mut logits) => {
-                                let ttft_ms = started.elapsed().as_millis() as u64;
-                                let max_new = 512usize;
-                                let mut pos = token_ids.len();
-                                for _ in 0..max_new {
+                        } else {
+                            ce.generate_stream_with_cancel(
+                                &token_ids,
+                                max_new,
+                                eos_id,
+                                &mut || cancel_flag.load(Ordering::SeqCst),
+                                |tok_id| {
                                     if cancel_flag.load(Ordering::SeqCst) {
                                         cancelled = true;
-                                        break;
+                                        return false;
                                     }
-                                    let next_id = logits
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, v)| v.is_finite())
-                                        .max_by(|a, b| a.1.total_cmp(b.1))
-                                        .map(|(i, _)| i as u32)
-                                        .unwrap_or(0);
-                                    output_tokens += 1;
+                                    if first {
+                                        ttft_ms = started.elapsed().as_millis() as u64;
+                                        first = false;
+                                    }
                                     let piece = if let Some(tok) = &state.tokenizer {
-                                        tok.decode(&[next_id])
+                                        tok.decode(&[tok_id])
                                     } else {
-                                        format!("<tok{next_id}> ")
+                                        format!("<tok{tok_id}> ")
                                     };
-                                    if !emit_delta_checked(
+                                    emit_delta_checked(
                                         writer,
                                         &req.id,
                                         &piece,
                                         &mut json_constraint,
-                                    ) {
-                                        cancelled = true;
-                                        break;
-                                    }
-                                    if eos_id == Some(next_id) {
-                                        break;
-                                    }
-                                    match be.decode_step(next_id, pos) {
-                                        Ok(l) => {
-                                            logits = l;
-                                            pos += 1;
-                                        }
-                                        Err(err) => {
-                                            let _ = write_ndjson_line(
-                                                writer,
-                                                &format_error(&req.id, &err.code, &err.message),
-                                            );
-                                            state.unregister_request(&req.id);
-                                            return;
-                                        }
-                                    }
-                                }
-                                state.unregister_request(&req.id);
-                                if cancelled {
-                                    let _ = write_ndjson_line(
-                                        writer,
-                                        &format_cancelled(&req.id, &req.id),
-                                    );
+                                    )
+                                },
+                            )
+                        };
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            cancelled = true;
+                        }
+                        state.unregister_request(&req.id);
+                        if cancelled {
+                            let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
+                            return;
+                        }
+                        match gpu_res {
+                            Ok((cached_tokens, _new_prefill, output_tokens)) => {
+                                let total_s = started.elapsed().as_secs_f32();
+                                let total_ms = (total_s * 1000.0) as f64;
+                                let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
+                                let kv_hit_pct = if token_ids.is_empty() {
+                                    0.0
                                 } else {
-                                    let _ = write_ndjson_line(
-                                        writer,
-                                        &format_done(
-                                            &req.id,
-                                            TokenUsage {
-                                                prompt_tokens: token_ids.len() as u64,
-                                                cached_tokens: 0,
-                                                output_tokens: output_tokens as u64,
-                                                ttft_ms,
-                                            },
-                                        ),
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                state.unregister_request(&req.id);
+                                    (cached_tokens as f64 / token_ids.len() as f64) * 100.0
+                                };
+                                append_daemon_run_receipt(
+                                    &state.zdr,
+                                    RunReceipt {
+                                        ts_unix_ms: std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as u64)
+                                            .unwrap_or(0),
+                                        model: req.model.clone().unwrap_or_default(),
+                                        quant: "Q4_G64".to_string(),
+                                        kv_mode: "k8v4".to_string(),
+                                        backend: "cuda".to_string(),
+                                        prompt_tokens: token_ids.len(),
+                                        cached_tokens,
+                                        output_tokens,
+                                        load_ms: 0.0,
+                                        ttft_ms: ttft_ms as f64,
+                                        decode_ms,
+                                        decode_tps: RunReceipt::compute_decode_tps(
+                                            output_tokens,
+                                            total_s,
+                                            ttft_ms,
+                                        )
+                                            as f64,
+                                        kv_hit_pct,
+                                        rss_mb: 0,
+                                        vram_mb: 0,
+                                        stop_reason: "completed".to_string(),
+                                    },
+                                );
                                 let _ = write_ndjson_line(
                                     writer,
-                                    &format_error(&req.id, &err.code, &err.message),
+                                    &format_done(
+                                        &req.id,
+                                        TokenUsage {
+                                            prompt_tokens: token_ids.len() as u64,
+                                            cached_tokens: cached_tokens as u64,
+                                            output_tokens: output_tokens as u64,
+                                            ttft_ms,
+                                        },
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = write_ndjson_line(
+                                    writer,
+                                    &format_error(&req.id, "cuda_error", &err.to_string()),
                                 );
                             }
                         }
@@ -535,91 +447,176 @@ pub(crate) fn dispatch_request(req: Request, state: &DaemonState, writer: &Arc<M
                     }
                 }
 
-                if let Ok(mut cq) = state.cpu_q4_engine.lock() {
-                    if let Some(ref mut ce) = *cq {
-                        ce.set_governor_hints(
-                            state.live_prefill_chunk.load(Ordering::Relaxed),
-                            state.live_yield_ms.load(Ordering::Relaxed),
-                        );
-                        let mut ttft_ms: u64 = 0;
-                        let mut first = true;
-                        let mut cancelled = false;
-                        let max_new = ce.sampling.max_tokens.clamp(1, 2048);
-                        let (cached_tokens, _new_prefill, output_tokens) =
-                            ce.generate_stream(&token_ids, max_new, eos_id, |tok_id| {
+                if let Ok(mut bg) = state.backend_engine.lock()
+                    && let Some(ref mut be) = *bg
+                {
+                    let mut output_tokens: usize = 0;
+                    let mut cancelled = false;
+                    match be.prefill(&token_ids) {
+                        Ok(mut logits) => {
+                            let ttft_ms = started.elapsed().as_millis() as u64;
+                            let max_new = 512usize;
+                            let mut pos = token_ids.len();
+                            for _ in 0..max_new {
                                 if cancel_flag.load(Ordering::SeqCst) {
                                     cancelled = true;
-                                    return false;
+                                    break;
                                 }
-                                if first {
-                                    ttft_ms = started.elapsed().as_millis() as u64;
-                                    first = false;
-                                }
+                                let next_id = logits
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, v)| v.is_finite())
+                                    .max_by(|a, b| a.1.total_cmp(b.1))
+                                    .map(|(i, _)| i as u32)
+                                    .unwrap_or(0);
+                                output_tokens += 1;
                                 let piece = if let Some(tok) = &state.tokenizer {
-                                    tok.decode(&[tok_id])
+                                    tok.decode(&[next_id])
                                 } else {
-                                    format!("<tok{tok_id}> ")
+                                    format!("<tok{next_id}> ")
                                 };
-                                emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
-                            });
-                        state.unregister_request(&req.id);
-                        if cancelled {
-                            let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
-                        } else {
-                            let total_s = started.elapsed().as_secs_f32();
-                            let total_ms = (total_s * 1000.0) as f64;
-                            let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
-                            let kv_hit_pct = if token_ids.is_empty() {
-                                0.0
-                            } else {
-                                (cached_tokens as f64 / token_ids.len() as f64) * 100.0
-                            };
-                            append_daemon_run_receipt(
-                                &state.zdr,
-                                RunReceipt {
-                                    ts_unix_ms: std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis() as u64)
-                                        .unwrap_or(0),
-                                    model: req.model.clone().unwrap_or_default(),
-                                    quant: "Q4_G64".to_string(),
-                                    kv_mode: "k8v4".to_string(),
-                                    backend: "cpu".to_string(),
-                                    prompt_tokens: token_ids.len(),
-                                    cached_tokens,
-                                    output_tokens,
-                                    load_ms: 0.0,
-                                    ttft_ms: ttft_ms as f64,
-                                    decode_ms,
-                                    decode_tps: RunReceipt::compute_decode_tps(
-                                        output_tokens,
-                                        total_s,
-                                        ttft_ms,
-                                    ) as f64,
-                                    kv_hit_pct,
-                                    rss_mb: (ce.memory_bytes() / (1024 * 1024)) as u64,
-                                    vram_mb: 0,
-                                    stop_reason: "completed".to_string(),
-                                },
-                            );
-                            if state.zdr.mode != ZdrMode::Standard {
-                                oktin_protocol::zeroize_u32(&mut token_ids);
+                                if !emit_delta_checked(
+                                    writer,
+                                    &req.id,
+                                    &piece,
+                                    &mut json_constraint,
+                                ) {
+                                    cancelled = true;
+                                    break;
+                                }
+                                if eos_id == Some(next_id) {
+                                    break;
+                                }
+                                match be.decode_step(next_id, pos) {
+                                    Ok(l) => {
+                                        logits = l;
+                                        pos += 1;
+                                    }
+                                    Err(err) => {
+                                        let _ = write_ndjson_line(
+                                            writer,
+                                            &format_error(&req.id, &err.code, &err.message),
+                                        );
+                                        state.unregister_request(&req.id);
+                                        return;
+                                    }
+                                }
                             }
+                            state.unregister_request(&req.id);
+                            if cancelled {
+                                let _ =
+                                    write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
+                            } else {
+                                let _ = write_ndjson_line(
+                                    writer,
+                                    &format_done(
+                                        &req.id,
+                                        TokenUsage {
+                                            prompt_tokens: token_ids.len() as u64,
+                                            cached_tokens: 0,
+                                            output_tokens: output_tokens as u64,
+                                            ttft_ms,
+                                        },
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            state.unregister_request(&req.id);
                             let _ = write_ndjson_line(
                                 writer,
-                                &format_done(
-                                    &req.id,
-                                    TokenUsage {
-                                        prompt_tokens: token_ids.len() as u64,
-                                        cached_tokens: cached_tokens as u64,
-                                        output_tokens: output_tokens as u64,
-                                        ttft_ms,
-                                    },
-                                ),
+                                &format_error(&req.id, &err.code, &err.message),
                             );
                         }
-                        return;
                     }
+                    return;
+                }
+
+                if let Ok(mut cq) = state.cpu_q4_engine.lock()
+                    && let Some(ref mut ce) = *cq
+                {
+                    ce.set_governor_hints(
+                        state.live_prefill_chunk.load(Ordering::Relaxed),
+                        state.live_yield_ms.load(Ordering::Relaxed),
+                    );
+                    let mut ttft_ms: u64 = 0;
+                    let mut first = true;
+                    let mut cancelled = false;
+                    let max_new = ce.sampling.max_tokens.clamp(1, 2048);
+                    let (cached_tokens, _new_prefill, output_tokens) =
+                        ce.generate_stream(&token_ids, max_new, eos_id, |tok_id| {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                cancelled = true;
+                                return false;
+                            }
+                            if first {
+                                ttft_ms = started.elapsed().as_millis() as u64;
+                                first = false;
+                            }
+                            let piece = if let Some(tok) = &state.tokenizer {
+                                tok.decode(&[tok_id])
+                            } else {
+                                format!("<tok{tok_id}> ")
+                            };
+                            emit_delta_checked(writer, &req.id, &piece, &mut json_constraint)
+                        });
+                    state.unregister_request(&req.id);
+                    if cancelled {
+                        let _ = write_ndjson_line(writer, &format_cancelled(&req.id, &req.id));
+                    } else {
+                        let total_s = started.elapsed().as_secs_f32();
+                        let total_ms = (total_s * 1000.0) as f64;
+                        let decode_ms = (total_ms - ttft_ms as f64).max(0.0);
+                        let kv_hit_pct = if token_ids.is_empty() {
+                            0.0
+                        } else {
+                            (cached_tokens as f64 / token_ids.len() as f64) * 100.0
+                        };
+                        append_daemon_run_receipt(
+                            &state.zdr,
+                            RunReceipt {
+                                ts_unix_ms: std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0),
+                                model: req.model.clone().unwrap_or_default(),
+                                quant: "Q4_G64".to_string(),
+                                kv_mode: "k8v4".to_string(),
+                                backend: "cpu".to_string(),
+                                prompt_tokens: token_ids.len(),
+                                cached_tokens,
+                                output_tokens,
+                                load_ms: 0.0,
+                                ttft_ms: ttft_ms as f64,
+                                decode_ms,
+                                decode_tps: RunReceipt::compute_decode_tps(
+                                    output_tokens,
+                                    total_s,
+                                    ttft_ms,
+                                ) as f64,
+                                kv_hit_pct,
+                                rss_mb: (ce.memory_bytes() / (1024 * 1024)) as u64,
+                                vram_mb: 0,
+                                stop_reason: "completed".to_string(),
+                            },
+                        );
+                        if state.zdr.mode != ZdrMode::Standard {
+                            oktin_protocol::zeroize_u32(&mut token_ids);
+                        }
+                        let _ = write_ndjson_line(
+                            writer,
+                            &format_done(
+                                &req.id,
+                                TokenUsage {
+                                    prompt_tokens: token_ids.len() as u64,
+                                    cached_tokens: cached_tokens as u64,
+                                    output_tokens: output_tokens as u64,
+                                    ttft_ms,
+                                },
+                            ),
+                        );
+                    }
+                    return;
                 }
 
                 let mut engine_guard = match state.engine.lock() {

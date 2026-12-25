@@ -22,10 +22,10 @@ fn scan_kv_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn user_oktin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for var in ["XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
-        if let Ok(v) = std::env::var(var) {
-            if !v.trim().is_empty() {
-                dirs.push(PathBuf::from(v).join("oktin"));
-            }
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            dirs.push(PathBuf::from(v).join("oktin"));
         }
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {

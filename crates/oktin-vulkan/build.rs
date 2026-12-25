@@ -28,19 +28,17 @@ fn compile_spv(src: &str, out: &Path) {
         .args(["-V", "--target-env", "vulkan1.3", src, "-o"])
         .arg(out)
         .status()
+        && status.success()
     {
-        if status.success() {
-            return;
-        }
+        return;
     }
     if let Ok(status) = Command::new("glslc")
         .args(["--target-env=vulkan1.3", src, "-o"])
         .arg(out)
         .status()
+        && status.success()
     {
-        if status.success() {
-            return;
-        }
+        return;
     }
     panic!(
         "Failed to compile Vulkan shader {src} to SPIR-V. Install glslang-tools (glslangValidator) or shaderc (glslc)."

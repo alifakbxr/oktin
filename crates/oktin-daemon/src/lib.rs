@@ -4,18 +4,18 @@ pub mod cuda_loader;
 use oktin_core::{EngineError, TransformerEngine};
 use oktin_hw::HardwareProfile;
 use oktin_ipc::{
-    format_cancelled, format_delta, format_done, format_error, format_models_list, format_pong,
-    format_preflight_rejected, IpcError, IpcServer, IpcStream, Method, ModelDescriptor, Request,
-    TokenUsage,
+    IpcError, IpcServer, IpcStream, Method, ModelDescriptor, Request, TokenUsage, format_cancelled,
+    format_delta, format_done, format_error, format_models_list, format_pong,
+    format_preflight_rejected,
 };
-use oktin_loader::{open_model_auto, MappedModel, ModelFormatLoader};
+use oktin_loader::{MappedModel, ModelFormatLoader, open_model_auto};
 use oktin_protocol::{RunReceipt, ZdrMode, ZdrPolicy};
 use oktin_scheduler::{BatchScheduler, BatchTicket};
 use oktin_tokenizer::BpeTokenizer;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -165,18 +165,18 @@ impl DaemonState {
                 {
                     last_auto_trim = Instant::now();
                     #[cfg(feature = "cuda")]
-                    if let Ok(mut cg) = state.cuda_engine.try_lock() {
-                        if let Some(ref mut ce) = *cg {
-                            let freed = ce.trim_memory();
-                            if freed > 0 {
-                                eprintln!(
-                                    "[governor] level={} auto-trimmed {:.1} MiB KV/scratch (psi_some={:.1}%, thermal={:?})",
-                                    plan.trim_level.as_str(),
-                                    freed as f64 / (1024.0 * 1024.0),
-                                    plan.psi_mem_some,
-                                    plan.thermal_c
-                                );
-                            }
+                    if let Ok(mut cg) = state.cuda_engine.try_lock()
+                        && let Some(ref mut ce) = *cg
+                    {
+                        let freed = ce.trim_memory();
+                        if freed > 0 {
+                            eprintln!(
+                                "[governor] level={} auto-trimmed {:.1} MiB KV/scratch (psi_some={:.1}%, thermal={:?})",
+                                plan.trim_level.as_str(),
+                                freed as f64 / (1024.0 * 1024.0),
+                                plan.psi_mem_some,
+                                plan.thermal_c
+                            );
                         }
                     }
                 }
@@ -256,11 +256,11 @@ impl DaemonState {
     }
 
     fn cancel_request(&self, target_id: &str) -> bool {
-        if let Ok(map) = self.active_requests.lock() {
-            if let Some(flag) = map.get(target_id) {
-                flag.store(true, Ordering::SeqCst);
-                return true;
-            }
+        if let Ok(map) = self.active_requests.lock()
+            && let Some(flag) = map.get(target_id)
+        {
+            flag.store(true, Ordering::SeqCst);
+            return true;
         }
         false
     }
@@ -383,7 +383,7 @@ pub(crate) fn emit_delta_checked(
     piece: &str,
     json_constraint: &mut Option<oktin_core::grammar::JsonConstraint>,
 ) -> bool {
-    if let Some(ref mut jc) = json_constraint {
+    if let Some(jc) = json_constraint {
         if !jc.advance_str(piece) {
             return false;
         }
@@ -436,20 +436,20 @@ pub fn resolve_model_file(name_or_path: &str) -> Option<std::path::PathBuf> {
     if p.is_file() {
         return Some(p.to_path_buf());
     }
-    if p.is_dir() {
-        if let Some(target) = find_tensor_file_in_dir(p) {
-            return Some(target);
-        }
+    if p.is_dir()
+        && let Some(target) = find_tensor_file_in_dir(p)
+    {
+        return Some(target);
     }
 
     // Check ~/.local/share/oktin/models/<name_or_path>
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let base = Path::new(&home).join(".local/share/oktin/models");
         let candidate_dir = base.join(name_or_path);
-        if candidate_dir.is_dir() {
-            if let Some(target) = find_tensor_file_in_dir(&candidate_dir) {
-                return Some(target);
-            }
+        if candidate_dir.is_dir()
+            && let Some(target) = find_tensor_file_in_dir(&candidate_dir)
+        {
+            return Some(target);
         }
         let candidate_file = base.join(format!("{name_or_path}.safetensors"));
         if candidate_file.is_file() {
@@ -475,12 +475,11 @@ fn find_tensor_file_in_dir(dir: &Path) -> Option<std::path::PathBuf> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() {
-                if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                    if ext == "safetensors" || ext == "oktin" {
-                        return Some(path);
-                    }
-                }
+            if path.is_file()
+                && let Some(ext) = path.extension().and_then(|s| s.to_str())
+                && (ext == "safetensors" || ext == "oktin")
+            {
+                return Some(path);
             }
         }
     }
@@ -530,18 +529,17 @@ pub fn discover_installed_models() -> Vec<(String, std::path::PathBuf, u64)> {
                 };
                 out.push((name, tensor_file, size));
             }
-        } else if path.is_file() {
-            if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                if ext == "safetensors" || ext == "oktin" {
-                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&name)
-                        .to_string();
-                    out.push((stem, path, size));
-                }
-            }
+        } else if path.is_file()
+            && let Some(ext) = path.extension().and_then(|s| s.to_str())
+            && (ext == "safetensors" || ext == "oktin")
+        {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&name)
+                .to_string();
+            out.push((stem, path, size));
         }
     }
     out

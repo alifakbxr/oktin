@@ -56,7 +56,7 @@ fn test_pre_flight_check_and_deterministic_mode() {
 #[test]
 fn test_real_decoder_forward_safetensors_vs_oktin_zero_diff() {
     use oktin_loader::{
-        build_oktin_file, MappedModel, SafeTensorsLoader, TensorDtype as LoaderDtype, TensorSpec,
+        MappedModel, SafeTensorsLoader, TensorDtype as LoaderDtype, TensorSpec, build_oktin_file,
     };
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};

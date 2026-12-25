@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use oktin_hw::power::{compute_efficiency, sample_power};
-use oktin_ipc::{default_socket_path, IpcClient, Method, Request};
+use oktin_ipc::{IpcClient, Method, Request, default_socket_path};
 
 use super::parse_flag_value;
 

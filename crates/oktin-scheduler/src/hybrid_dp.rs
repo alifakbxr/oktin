@@ -142,7 +142,7 @@ pub fn plan_multi_gpu_slices(
         } else if let Some((idx, _)) = rem_vram
             .iter()
             .enumerate()
-            .find(|(_, &v)| v >= bytes_per_layer)
+            .find(|&(_, &v)| v >= bytes_per_layer)
         {
             rem_vram[idx] = rem_vram[idx].saturating_sub(bytes_per_layer);
             out.push(LayerPlacement::Gpu {

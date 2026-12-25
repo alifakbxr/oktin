@@ -2,6 +2,7 @@
 name = "oktin-metal"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Optional Apple Silicon Metal GPU backend (unified memory) for Oktin"
 

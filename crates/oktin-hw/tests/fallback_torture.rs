@@ -3,8 +3,8 @@
 use oktin_hw::governor::{CoreTopology, GovernorMode};
 use oktin_hw::plan::{FallbackLadderState, FallbackReason, Subsystem};
 use oktin_hw::profile::{
-    parse_io_uring_disabled, CpuIsaFlags, IoStrategy, KernelCaps, MemoryBudgetSummary,
-    MicroArchCaps, OktinDeviceProfile, OsKind, StorageClass,
+    CpuIsaFlags, IoStrategy, KernelCaps, MemoryBudgetSummary, MicroArchCaps, OktinDeviceProfile,
+    OsKind, StorageClass, parse_io_uring_disabled,
 };
 
 #[test]

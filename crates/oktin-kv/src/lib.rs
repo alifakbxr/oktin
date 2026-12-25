@@ -477,16 +477,16 @@ impl KvCacheManager {
             if block.role == KvBlockRole::Anchor {
                 continue;
             }
-            if let Some(payload) = &block.payload {
-                if !matches!(payload, QuantizedPayload::Q4 { .. }) {
-                    let old_bytes = block.byte_size;
-                    let f32_vals = payload.to_f32();
-                    let q4 = QuantizedPayload::from_f32(&f32_vals, KvQuantization::Q4);
-                    let new_bytes = q4.byte_size();
-                    block.payload = Some(q4);
-                    block.byte_size = new_bytes;
-                    reclaimed += old_bytes.saturating_sub(new_bytes);
-                }
+            if let Some(payload) = &block.payload
+                && !matches!(payload, QuantizedPayload::Q4 { .. })
+            {
+                let old_bytes = block.byte_size;
+                let f32_vals = payload.to_f32();
+                let q4 = QuantizedPayload::from_f32(&f32_vals, KvQuantization::Q4);
+                let new_bytes = q4.byte_size();
+                block.payload = Some(q4);
+                block.byte_size = new_bytes;
+                reclaimed += old_bytes.saturating_sub(new_bytes);
             }
         }
         reclaimed
@@ -653,15 +653,15 @@ impl KvCacheManager {
                     .and_then(|b| b.payload.as_ref())
                     .map(QuantizedPayload::to_bytes);
 
-                if let Some(bytes) = payload_bytes {
-                    if self.write_cold_block(victim_hash, &bytes) {
-                        if let Some(b) = self.blocks.get_mut(&victim_hash) {
-                            b.tier = CacheTier::ColdNvme;
-                            b.payload = None;
-                            self.stats.demotions += 1;
-                        }
-                        continue;
+                if let Some(bytes) = payload_bytes
+                    && self.write_cold_block(victim_hash, &bytes)
+                {
+                    if let Some(b) = self.blocks.get_mut(&victim_hash) {
+                        b.tier = CacheTier::ColdNvme;
+                        b.payload = None;
+                        self.stats.demotions += 1;
                     }
+                    continue;
                 }
             }
 

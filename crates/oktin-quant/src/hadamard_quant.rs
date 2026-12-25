@@ -74,11 +74,7 @@ pub fn nearest_e8(v: &[f32; 8]) -> [f32; 8] {
     }
     let dist0: f32 = (0..8).map(|i| (v[i] - d8_0[i]).powi(2)).sum();
     let dist1: f32 = (0..8).map(|i| (v[i] - d8_1[i]).powi(2)).sum();
-    if dist0 <= dist1 {
-        d8_0
-    } else {
-        d8_1
-    }
+    if dist0 <= dist1 { d8_0 } else { d8_1 }
 }
 
 /// Compact 2-bit/weight `E8P` lattice block (8 weights packed into 2 bytes + block scale & coset).

@@ -1,7 +1,7 @@
 //! Contiguous flash/SSD neuron-bundle streamer (`256–512 KB` clusters) with
 //! alignment-safe unbuffered/pread fallback.
 
-use oktin_hw::profile::{align_up, IoStrategy, StorageClass};
+use oktin_hw::profile::{IoStrategy, StorageClass, align_up};
 
 /// Contiguous bundle descriptor (`up`/`gate` row + `down` column packed together).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

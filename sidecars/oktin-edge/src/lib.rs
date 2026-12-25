@@ -1,4 +1,4 @@
-use oktin_ipc::{extract_json_string, IpcClient, Method, Request};
+use oktin_ipc::{IpcClient, Method, Request, extract_json_string};
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -309,7 +309,9 @@ fn handle_http_connection(
         match gw.authenticate(auth_header.as_deref()) {
             Ok(t) => t,
             Err(EdgeError::Unauthorized(msg)) => {
-                let body = format!("{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"code\":\"unauthorized\"}}}}");
+                let body = format!(
+                    "{{\"error\":{{\"message\":\"{msg}\",\"type\":\"invalid_request_error\",\"code\":\"unauthorized\"}}}}"
+                );
                 write_http_response(
                     &mut stream,
                     401,
@@ -684,12 +686,11 @@ fn handle_http_connection(
         });
 
         let mut models_json = "[]".to_string();
-        if let Ok(Some(line)) = ipc.read_line() {
-            if let Some(idx) = line.find("\"models\":[") {
-                if let Some(end) = line.rfind(']') {
-                    models_json = line[idx + 9..=end].to_string();
-                }
-            }
+        if let Ok(Some(line)) = ipc.read_line()
+            && let Some(idx) = line.find("\"models\":[")
+            && let Some(end) = line.rfind(']')
+        {
+            models_json = line[idx + 9..=end].to_string();
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

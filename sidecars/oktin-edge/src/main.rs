@@ -60,24 +60,24 @@ fn main() {
     // Register API keys from --key arguments
     let mut key_count = 0;
     for (i, arg) in args.iter().enumerate() {
-        if arg == "--key" {
-            if let Some(spec) = args.get(i + 1) {
-                let parts: Vec<&str> = spec.split(':').collect();
-                if parts.len() == 4 {
-                    let key = parts[0];
-                    let tenant_id = parts[1].to_string();
-                    let rps: f64 = parts[2].parse().unwrap_or(10.0);
-                    let price: f64 = parts[3].parse().unwrap_or(2.0);
-                    gateway.register_key(
-                        key,
-                        TenantProfile {
-                            tenant_id,
-                            rps_limit: rps,
-                            price_per_1m_tokens: price,
-                        },
-                    );
-                    key_count += 1;
-                }
+        if arg == "--key"
+            && let Some(spec) = args.get(i + 1)
+        {
+            let parts: Vec<&str> = spec.split(':').collect();
+            if parts.len() == 4 {
+                let key = parts[0];
+                let tenant_id = parts[1].to_string();
+                let rps: f64 = parts[2].parse().unwrap_or(10.0);
+                let price: f64 = parts[3].parse().unwrap_or(2.0);
+                gateway.register_key(
+                    key,
+                    TenantProfile {
+                        tenant_id,
+                        rps_limit: rps,
+                        price_per_1m_tokens: price,
+                    },
+                );
+                key_count += 1;
             }
         }
     }

@@ -878,15 +878,21 @@ impl ResidentCudaEngine {
                 self.decode_stream,
             ))?;
             if self.sampling.temperature > 0.0 {
-                let mut host_logits = vec![0.0f32; self.cfg.vocab];
+                if self.host_logits_scratch.len() != self.cfg.vocab {
+                    self.host_logits_scratch.resize(self.cfg.vocab, 0.0);
+                }
                 chk(oktin_cuda_memcpy_d2h_async(
-                    host_logits.as_mut_ptr() as *mut c_void,
+                    self.host_logits_scratch.as_mut_ptr() as *mut c_void,
                     self.d_logits.as_ptr(),
                     self.cfg.vocab * 4,
                     self.decode_stream,
                 ))?;
                 chk(oktin_cuda_stream_sync(self.decode_stream))?;
-                next_tok = sample_logits(&host_logits, &self.sampling, &mut self.rng_state);
+                next_tok = sample_logits(
+                    &self.host_logits_scratch,
+                    &self.sampling,
+                    &mut self.rng_state,
+                );
             } else {
                 chk(oktin_cuda_memcpy_d2h_async(
                     &mut next_tok as *mut u32 as *mut c_void,
@@ -1067,15 +1073,21 @@ impl ResidentCudaEngine {
                 self.decode_stream,
             ))?;
             if self.sampling.temperature > 0.0 {
-                let mut host_logits = vec![0.0f32; self.cfg.vocab];
+                if self.host_logits_scratch.len() != self.cfg.vocab {
+                    self.host_logits_scratch.resize(self.cfg.vocab, 0.0);
+                }
                 chk(oktin_cuda_memcpy_d2h_async(
-                    host_logits.as_mut_ptr() as *mut c_void,
+                    self.host_logits_scratch.as_mut_ptr() as *mut c_void,
                     self.d_logits.as_ptr(),
                     self.cfg.vocab * 4,
                     self.decode_stream,
                 ))?;
                 chk(oktin_cuda_stream_sync(self.decode_stream))?;
-                next_tok = sample_logits(&host_logits, &self.sampling, &mut self.rng_state);
+                next_tok = sample_logits(
+                    &self.host_logits_scratch,
+                    &self.sampling,
+                    &mut self.rng_state,
+                );
             } else {
                 chk(oktin_cuda_memcpy_d2h_async(
                     &mut next_tok as *mut u32 as *mut c_void,

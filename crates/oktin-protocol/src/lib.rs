@@ -2,7 +2,7 @@
 //! Zero dependencies on UI, daemon, or execution backends.
 
 use std::fmt;
-use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::atomic::{Ordering, compiler_fence};
 
 /// Canonical default maximum output tokens across CLI, SDK, and protocol DTOs.
 pub const DEFAULT_MAX_TOKENS: usize = 512;

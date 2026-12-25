@@ -14,14 +14,14 @@
 //! - flat, pre-reserved KV cache per layer and a pre-computed RoPE frequency table.
 
 use oktin_loader::{AdviceHint, ModelFormatLoader};
-use oktin_quant::quant::{dot_q4_g64_row, Q4Matrix, Q4_GROUP_SIZE};
+use oktin_quant::quant::{Q4_GROUP_SIZE, Q4Matrix, dot_q4_g64_row};
 use oktin_quant::quant_ladder::{LadderMatrix, QuantTier};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
 mod cpu_pool;
 pub(crate) use cpu_pool::*;
-pub use cpu_pool::{cpu_threads, f32_to_bf16_bits, sample_logits, SamplingConfig};
+pub use cpu_pool::{SamplingConfig, cpu_threads, f32_to_bf16_bits, sample_logits};
 
 pub struct PreparedInput {
     pub x: Vec<f32>,
@@ -121,149 +121,157 @@ unsafe fn dot_q4_g64_vnni(
     q8_scales: &[f32],
     q8_bias: &[f32],
 ) -> f32 {
-    use std::arch::x86_64::*;
-    let mask0f = _mm256_set1_epi8(0x0F);
-    let zero = _mm512_setzero_si512();
-    let mut acc = _mm512_setzero_ps();
-    let mut bias_acc = 0.0f32;
-    let p = packed.as_ptr();
-    let x = q8_eo.as_ptr();
-    for g in 0..scales.len() {
-        let p256 = _mm256_loadu_si256(p.add(g * 32) as *const __m256i);
-        let lo = _mm256_and_si256(p256, mask0f);
-        let hi = _mm256_and_si256(_mm256_srli_epi16(p256, 4), mask0f);
-        let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-        let x64 = _mm512_loadu_si512(x.add(g * 64) as *const __m512i);
-        let dot16 = _mm512_dpbusd_epi32(zero, w64, x64);
-        let sw = *scales.get_unchecked(g);
-        let xs = *q8_scales.get_unchecked(g);
-        let xb = *q8_bias.get_unchecked(g);
-        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot16), _mm512_set1_ps(sw * xs), acc);
-        bias_acc += sw * xb;
+    unsafe {
+        use std::arch::x86_64::*;
+        let mask0f = _mm256_set1_epi8(0x0F);
+        let zero = _mm512_setzero_si512();
+        let mut acc = _mm512_setzero_ps();
+        let mut bias_acc = 0.0f32;
+        let p = packed.as_ptr();
+        let x = q8_eo.as_ptr();
+        for g in 0..scales.len() {
+            let p256 = _mm256_loadu_si256(p.add(g * 32) as *const __m256i);
+            let lo = _mm256_and_si256(p256, mask0f);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(p256, 4), mask0f);
+            let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            let x64 = _mm512_loadu_si512(x.add(g * 64) as *const __m512i);
+            let dot16 = _mm512_dpbusd_epi32(zero, w64, x64);
+            let sw = *scales.get_unchecked(g);
+            let xs = *q8_scales.get_unchecked(g);
+            let xb = *q8_bias.get_unchecked(g);
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot16), _mm512_set1_ps(sw * xs), acc);
+            bias_acc += sw * xb;
+        }
+        _mm512_reduce_add_ps(acc) + bias_acc
     }
-    _mm512_reduce_add_ps(acc) + bias_acc
 }
 
 /// Processes 4 output rows simultaneously in AVX-512 VNNI so `x64` is loaded once per 4 rows.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn dot_q4_g64_vnni_4rows(m: &Q4Matrix, r0: usize, x: &PreparedInput, out4: &mut [f32; 4]) {
-    use std::arch::x86_64::*;
-    let ppr = m.in_dim / 2;
-    let gpr = m.in_dim / Q4_GROUP_SIZE;
-    let mask0f = _mm256_set1_epi8(0x0F);
-    let zero = _mm512_setzero_si512();
+    unsafe {
+        use std::arch::x86_64::*;
+        let ppr = m.in_dim / 2;
+        let gpr = m.in_dim / Q4_GROUP_SIZE;
+        let mask0f = _mm256_set1_epi8(0x0F);
+        let zero = _mm512_setzero_si512();
 
-    let p0 = m.packed.as_ptr().add(r0 * ppr);
-    let p1 = p0.add(ppr);
-    let p2 = p1.add(ppr);
-    let p3 = p2.add(ppr);
-    let s0 = m.scales.as_ptr().add(r0 * gpr);
-    let s1 = s0.add(gpr);
-    let s2 = s1.add(gpr);
-    let s3 = s2.add(gpr);
-    let xp = x.q8_eo.as_ptr();
+        let p0 = m.packed.as_ptr().add(r0 * ppr);
+        let p1 = p0.add(ppr);
+        let p2 = p1.add(ppr);
+        let p3 = p2.add(ppr);
+        let s0 = m.scales.as_ptr().add(r0 * gpr);
+        let s1 = s0.add(gpr);
+        let s2 = s1.add(gpr);
+        let s3 = s2.add(gpr);
+        let xp = x.q8_eo.as_ptr();
 
-    let mut a0 = _mm512_setzero_ps();
-    let mut a1 = _mm512_setzero_ps();
-    let mut a2 = _mm512_setzero_ps();
-    let mut a3 = _mm512_setzero_ps();
-    let mut b0 = 0.0f32;
-    let mut b1 = 0.0f32;
-    let mut b2 = 0.0f32;
-    let mut b3 = 0.0f32;
+        let mut a0 = _mm512_setzero_ps();
+        let mut a1 = _mm512_setzero_ps();
+        let mut a2 = _mm512_setzero_ps();
+        let mut a3 = _mm512_setzero_ps();
+        let mut b0 = 0.0f32;
+        let mut b1 = 0.0f32;
+        let mut b2 = 0.0f32;
+        let mut b3 = 0.0f32;
 
-    for g in 0..gpr {
-        let x64 = _mm512_loadu_si512(xp.add(g * 64) as *const __m512i);
-        let xs = *x.q8_scales.get_unchecked(g);
-        let xb = *x.q8_bias.get_unchecked(g);
-        let goff = g * 32;
+        for g in 0..gpr {
+            let x64 = _mm512_loadu_si512(xp.add(g * 64) as *const __m512i);
+            let xs = *x.q8_scales.get_unchecked(g);
+            let xb = *x.q8_bias.get_unchecked(g);
+            let goff = g * 32;
 
-        macro_rules! step_row {
-            ($pp:expr, $sp:expr, $acc:expr, $bacc:expr) => {{
-                let pv = _mm256_loadu_si256($pp.add(goff) as *const __m256i);
-                let lo = _mm256_and_si256(pv, mask0f);
-                let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
-                let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-                let d16 = _mm512_dpbusd_epi32(zero, w64, x64);
-                let sw = *$sp.add(g);
-                $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d16), _mm512_set1_ps(sw * xs), $acc);
-                $bacc += sw * xb;
-            }};
+            macro_rules! step_row {
+                ($pp:expr, $sp:expr, $acc:expr, $bacc:expr) => {{
+                    let pv = _mm256_loadu_si256($pp.add(goff) as *const __m256i);
+                    let lo = _mm256_and_si256(pv, mask0f);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(pv, 4), mask0f);
+                    let w64 = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                    let d16 = _mm512_dpbusd_epi32(zero, w64, x64);
+                    let sw = *$sp.add(g);
+                    $acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d16), _mm512_set1_ps(sw * xs), $acc);
+                    $bacc += sw * xb;
+                }};
+            }
+            step_row!(p0, s0, a0, b0);
+            step_row!(p1, s1, a1, b1);
+            step_row!(p2, s2, a2, b2);
+            step_row!(p3, s3, a3, b3);
         }
-        step_row!(p0, s0, a0, b0);
-        step_row!(p1, s1, a1, b1);
-        step_row!(p2, s2, a2, b2);
-        step_row!(p3, s3, a3, b3);
-    }
 
-    out4[0] = _mm512_reduce_add_ps(a0) + b0;
-    out4[1] = _mm512_reduce_add_ps(a1) + b1;
-    out4[2] = _mm512_reduce_add_ps(a2) + b2;
-    out4[3] = _mm512_reduce_add_ps(a3) + b3;
+        out4[0] = _mm512_reduce_add_ps(a0) + b0;
+        out4[1] = _mm512_reduce_add_ps(a1) + b1;
+        out4[2] = _mm512_reduce_add_ps(a2) + b2;
+        out4[3] = _mm512_reduce_add_ps(a3) + b3;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_q4_g64_avx512(packed: &[u8], scales: &[f32], even: &[f32], odd: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    debug_assert!(packed.len() >= scales.len() * 32);
-    debug_assert!(even.len() >= scales.len() * 32 && odd.len() >= scales.len() * 32);
-    let mask = _mm512_set1_epi32(0x0F);
-    let eight = _mm512_set1_ps(8.0);
-    let mut acc = _mm512_setzero_ps();
-    let p = packed.as_ptr();
-    let e = even.as_ptr();
-    let o = odd.as_ptr();
-    for (g, &scale) in scales.iter().enumerate() {
-        let mut gacc = _mm512_setzero_ps();
-        let base = g * 32;
-        for k in 0..2 {
-            let off = base + k * 16;
-            let bytes = _mm_loadu_si128(p.add(off) as *const __m128i);
-            let b32 = _mm512_cvtepu8_epi32(bytes);
-            let lo = _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_and_si512(b32, mask)), eight);
-            let hi = _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(b32, 4)), eight);
-            gacc = _mm512_fmadd_ps(lo, _mm512_loadu_ps(e.add(off)), gacc);
-            gacc = _mm512_fmadd_ps(hi, _mm512_loadu_ps(o.add(off)), gacc);
+    unsafe {
+        use std::arch::x86_64::*;
+        debug_assert!(packed.len() >= scales.len() * 32);
+        debug_assert!(even.len() >= scales.len() * 32 && odd.len() >= scales.len() * 32);
+        let mask = _mm512_set1_epi32(0x0F);
+        let eight = _mm512_set1_ps(8.0);
+        let mut acc = _mm512_setzero_ps();
+        let p = packed.as_ptr();
+        let e = even.as_ptr();
+        let o = odd.as_ptr();
+        for (g, &scale) in scales.iter().enumerate() {
+            let mut gacc = _mm512_setzero_ps();
+            let base = g * 32;
+            for k in 0..2 {
+                let off = base + k * 16;
+                let bytes = _mm_loadu_si128(p.add(off) as *const __m128i);
+                let b32 = _mm512_cvtepu8_epi32(bytes);
+                let lo = _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_and_si512(b32, mask)), eight);
+                let hi = _mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(b32, 4)), eight);
+                gacc = _mm512_fmadd_ps(lo, _mm512_loadu_ps(e.add(off)), gacc);
+                gacc = _mm512_fmadd_ps(hi, _mm512_loadu_ps(o.add(off)), gacc);
+            }
+            acc = _mm512_fmadd_ps(gacc, _mm512_set1_ps(scale), acc);
         }
-        acc = _mm512_fmadd_ps(gacc, _mm512_set1_ps(scale), acc);
+        _mm512_reduce_add_ps(acc)
     }
-    _mm512_reduce_add_ps(acc)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q4_g64_avx2(packed: &[u8], scales: &[f32], even: &[f32], odd: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    debug_assert!(packed.len() >= scales.len() * 32);
-    debug_assert!(even.len() >= scales.len() * 32 && odd.len() >= scales.len() * 32);
-    let mask = _mm256_set1_epi32(0x0F);
-    let eight = _mm256_set1_ps(8.0);
-    let mut acc = _mm256_setzero_ps();
-    let p = packed.as_ptr();
-    let e = even.as_ptr();
-    let o = odd.as_ptr();
-    for (g, &scale) in scales.iter().enumerate() {
-        let mut gacc = _mm256_setzero_ps();
-        let base = g * 32;
-        for k in 0..4 {
-            let off = base + k * 8;
-            let bytes = _mm_loadl_epi64(p.add(off) as *const __m128i);
-            let b32 = _mm256_cvtepu8_epi32(bytes);
-            let lo = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_and_si256(b32, mask)), eight);
-            let hi = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(b32, 4)), eight);
-            gacc = _mm256_fmadd_ps(lo, _mm256_loadu_ps(e.add(off)), gacc);
-            gacc = _mm256_fmadd_ps(hi, _mm256_loadu_ps(o.add(off)), gacc);
+    unsafe {
+        use std::arch::x86_64::*;
+        debug_assert!(packed.len() >= scales.len() * 32);
+        debug_assert!(even.len() >= scales.len() * 32 && odd.len() >= scales.len() * 32);
+        let mask = _mm256_set1_epi32(0x0F);
+        let eight = _mm256_set1_ps(8.0);
+        let mut acc = _mm256_setzero_ps();
+        let p = packed.as_ptr();
+        let e = even.as_ptr();
+        let o = odd.as_ptr();
+        for (g, &scale) in scales.iter().enumerate() {
+            let mut gacc = _mm256_setzero_ps();
+            let base = g * 32;
+            for k in 0..4 {
+                let off = base + k * 8;
+                let bytes = _mm_loadl_epi64(p.add(off) as *const __m128i);
+                let b32 = _mm256_cvtepu8_epi32(bytes);
+                let lo = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_and_si256(b32, mask)), eight);
+                let hi = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(b32, 4)), eight);
+                gacc = _mm256_fmadd_ps(lo, _mm256_loadu_ps(e.add(off)), gacc);
+                gacc = _mm256_fmadd_ps(hi, _mm256_loadu_ps(o.add(off)), gacc);
+            }
+            acc = _mm256_fmadd_ps(gacc, _mm256_set1_ps(scale), acc);
         }
-        acc = _mm256_fmadd_ps(gacc, _mm256_set1_ps(scale), acc);
+        let hi128 = _mm256_extractf128_ps(acc, 1);
+        let lo128 = _mm256_castps256_ps128(acc);
+        let s = _mm_add_ps(hi128, lo128);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
+        _mm_cvtss_f32(s)
     }
-    let hi128 = _mm256_extractf128_ps(acc, 1);
-    let lo128 = _mm256_castps256_ps128(acc);
-    let s = _mm_add_ps(hi128, lo128);
-    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
-    _mm_cvtss_f32(s)
 }
 
 /// Quantization policy for host-resident CPU inference weights.
@@ -409,23 +417,23 @@ impl HostWeight {
     #[inline]
     fn dot_chunk_1(&self, r0: usize, x: &PreparedInput, chunk: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
-        if let Self::Q4(m) = self {
-            if has_avx512_vnni() {
-                let mut i = 0usize;
-                let n = chunk.len();
-                while i + 4 <= n {
-                    let mut tmp = [0.0f32; 4];
-                    // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim` because `chunk` is within `out_dim`.
-                    unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp) };
-                    chunk[i..i + 4].copy_from_slice(&tmp);
-                    i += 4;
-                }
-                while i < n {
-                    chunk[i] = self.dot_row(r0 + i, x);
-                    i += 1;
-                }
-                return;
+        if let Self::Q4(m) = self
+            && has_avx512_vnni()
+        {
+            let mut i = 0usize;
+            let n = chunk.len();
+            while i + 4 <= n {
+                let mut tmp = [0.0f32; 4];
+                // SAFETY: AVX-512 VNNI verified; `r0 + i + 3 < m.out_dim` because `chunk` is within `out_dim`.
+                unsafe { dot_q4_g64_vnni_4rows(m, r0 + i, x, &mut tmp) };
+                chunk[i..i + 4].copy_from_slice(&tmp);
+                i += 4;
             }
+            while i < n {
+                chunk[i] = self.dot_row(r0 + i, x);
+                i += 1;
+            }
+            return;
         }
         for (i, dst) in chunk.iter_mut().enumerate() {
             *dst = self.dot_row(r0 + i, x);
@@ -630,6 +638,14 @@ pub(crate) fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(w).map(|(&a, &b)| a * inv * b).collect()
 }
 
+pub(crate) fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
+    let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (x.len().max(1) as f64);
+    let inv = (1.0 / (mean_sq + eps as f64).sqrt()) as f32;
+    for (a, &b) in x.iter_mut().zip(w) {
+        *a = *a * inv * b;
+    }
+}
+
 pub(crate) fn decode_bf16(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<2>()
@@ -830,20 +846,18 @@ impl CpuLayer {
             }
         }
         // Optional per-head QK-Norm (Qwen3, Gemma 3) applied before RoPE.
-        if let Some(ref qn) = self.q_norm {
-            if qn.len() == hd {
-                for head_slice in q.chunks_exact_mut(hd) {
-                    let normed_h = rmsnorm(head_slice, qn, cfg.rms_eps);
-                    head_slice.copy_from_slice(&normed_h);
-                }
+        if let Some(ref qn) = self.q_norm
+            && qn.len() == hd
+        {
+            for head_slice in q.chunks_exact_mut(hd) {
+                rmsnorm_inplace(head_slice, qn, cfg.rms_eps);
             }
         }
-        if let Some(ref kn) = self.k_norm {
-            if kn.len() == hd {
-                for head_slice in k.chunks_exact_mut(hd) {
-                    let normed_h = rmsnorm(head_slice, kn, cfg.rms_eps);
-                    head_slice.copy_from_slice(&normed_h);
-                }
+        if let Some(ref kn) = self.k_norm
+            && kn.len() == hd
+        {
+            for head_slice in k.chunks_exact_mut(hd) {
+                rmsnorm_inplace(head_slice, kn, cfg.rms_eps);
             }
         }
         for j in 0..t {

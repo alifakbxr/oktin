@@ -86,17 +86,18 @@ fn read_daemon_rss_mb() -> Option<u64> {
         }
         if let Ok(bytes) = fs::read(p.join("cmdline")) {
             let cmdline = String::from_utf8_lossy(&bytes).replace('\0', " ");
-            if cmdline.contains("oktin") && cmdline.contains(" up") {
-                if let Ok(status) = fs::read_to_string(p.join("status")) {
-                    for line in status.lines() {
-                        if let Some(rest) = line.strip_prefix("VmRSS:") {
-                            let kb: u64 = rest
-                                .split_whitespace()
-                                .next()
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0);
-                            return Some((kb / 1024).max(1));
-                        }
+            if cmdline.contains("oktin")
+                && cmdline.contains(" up")
+                && let Ok(status) = fs::read_to_string(p.join("status"))
+            {
+                for line in status.lines() {
+                    if let Some(rest) = line.strip_prefix("VmRSS:") {
+                        let kb: u64 = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        return Some((kb / 1024).max(1));
                     }
                 }
             }
@@ -204,7 +205,9 @@ pub(crate) fn cmd_rm(args: &[String]) {
         }
     }
     let Some(target) = args.first() else {
-        eprintln!("Error: model name is required. Example: oktin rm qwen2.5-coder-1.5b (or oktin rm --cache)");
+        eprintln!(
+            "Error: model name is required. Example: oktin rm qwen2.5-coder-1.5b (or oktin rm --cache)"
+        );
         process::exit(1);
     };
     if !is_safe_model_name(target) {
@@ -246,11 +249,15 @@ pub(crate) fn cmd_pull(args: &[String]) {
         process::exit(1);
     }
     let Some(repo) = args.first() else {
-        eprintln!("Error: HuggingFace repository is required. Example: oktin pull HuggingFaceTB/SmolLM2-135M-Instruct");
+        eprintln!(
+            "Error: HuggingFace repository is required. Example: oktin pull HuggingFaceTB/SmolLM2-135M-Instruct"
+        );
         process::exit(1);
     };
     if !is_safe_hf_repo(repo) {
-        eprintln!("Error: repository '{repo}' is invalid. Use 'owner/model' without '..' or unsafe characters.");
+        eprintln!(
+            "Error: repository '{repo}' is invalid. Use 'owner/model' without '..' or unsafe characters."
+        );
         process::exit(1);
     }
     let Some(home) = env::var_os("HOME") else {
@@ -609,8 +616,8 @@ pub(crate) fn cmd_tune(args: &[String]) {
 
 pub(crate) fn cmd_eval_kl(args: &[String]) {
     use oktin_quant::quant_ladder::{
-        dequantize_block, eval_weight_fidelity, quantize_block, QuantTier, WeightFidelityReport,
-        LADDER_GROUP_SIZE,
+        LADDER_GROUP_SIZE, QuantTier, WeightFidelityReport, dequantize_block, eval_weight_fidelity,
+        quantize_block,
     };
     let as_json = args.iter().any(|a| a == "--json");
     let use_quarot = args.iter().any(|a| a == "--quarot");
@@ -619,7 +626,7 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
 
     // Full logit-level KL divergence / top-1 agreement / PPL delta evaluation (default when
     // --model is passed without --quick).
-    if let (Some(ref m), false) = (&model_arg, quick_mode) {
+    if let (Some(m), false) = (&model_arg, quick_mode) {
         let mpath = resolve_model_file(m);
         match load_optional_model_auto(mpath.as_deref()) {
             Ok((Some(loader), tok_opt, name)) => {
@@ -732,7 +739,9 @@ pub(crate) fn cmd_eval_kl(args: &[String]) {
                         oktin_ipc::escape_json(&name)
                     );
                 } else {
-                    println!("=== Oktin Logit-KL Eval (BF16 ref vs Q4_G64, model={name}, steps={steps}) ===");
+                    println!(
+                        "=== Oktin Logit-KL Eval (BF16 ref vs Q4_G64, model={name}, steps={steps}) ==="
+                    );
                     println!("kl_mean     : {kl_mean:.6}");
                     println!("kl_p99      : {kl_p99:.6}");
                     println!(

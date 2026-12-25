@@ -41,7 +41,10 @@ fn to_bf16_bytes<'a>(
         TensorDtype::BF16 => Ok(std::borrow::Cow::Borrowed(raw)),
         TensorDtype::F16 => {
             if !raw.len().is_multiple_of(2) {
-                return Err(format!("tensor '{name}' has odd F16 byte length {}", raw.len()));
+                return Err(format!(
+                    "tensor '{name}' has odd F16 byte length {}",
+                    raw.len()
+                ));
             }
             let mut out = Vec::with_capacity(raw.len());
             for chunk in raw.as_chunks::<2>().0 {
@@ -53,7 +56,10 @@ fn to_bf16_bytes<'a>(
         }
         TensorDtype::F32 => {
             if !raw.len().is_multiple_of(4) {
-                return Err(format!("tensor '{name}' has invalid F32 byte length {}", raw.len()));
+                return Err(format!(
+                    "tensor '{name}' has invalid F32 byte length {}",
+                    raw.len()
+                ));
             }
             let mut out = Vec::with_capacity(raw.len() / 2);
             for chunk in raw.as_chunks::<4>().0 {
@@ -106,7 +112,7 @@ pub fn load_resident_cuda_with_options(
     cache_tag: Option<&str>,
 ) -> Result<ResidentCudaEngine, String> {
     use oktin_loader::q4_cache::{
-        compute_fingerprint, default_q4_cache_dir, save_q4_cache, Q4CacheEntry, Q4CacheMmap,
+        Q4CacheEntry, Q4CacheMmap, compute_fingerprint, default_q4_cache_dir, save_q4_cache,
     };
 
     let entries = loader.tensor_entries();
@@ -161,15 +167,15 @@ pub fn load_resident_cuda_with_options(
 
     let upload_weight = |name_candidates: &[&str]| -> Result<DeviceWeight, String> {
         let e = find(name_candidates)?;
-        if use_q4 && e.shape.len() == 2 {
-            if let Some(ref cache) = q4_cache {
-                if let Some((od, id, q4, scales)) = cache.get(&e.name) {
-                    if od == e.shape[0] && id == e.shape[1] {
-                        return DeviceWeight::upload_q4_raw(q4, scales)
-                            .map_err(|err| format!("upload cached q4 {}: {err}", e.name));
-                    }
-                }
-            }
+        if use_q4
+            && e.shape.len() == 2
+            && let Some(ref cache) = q4_cache
+            && let Some((od, id, q4, scales)) = cache.get(&e.name)
+            && od == e.shape[0]
+            && id == e.shape[1]
+        {
+            return DeviceWeight::upload_q4_raw(q4, scales)
+                .map_err(|err| format!("upload cached q4 {}: {err}", e.name));
         }
         let bytes = loader
             .weights_slice(&e.name)
@@ -298,20 +304,20 @@ pub fn load_resident_cuda_with_options(
 
     if should_save_cache {
         let items = new_cache_items.into_inner();
-        if !items.is_empty() {
-            if let (Some(fp), Some(path)) = (cache_fp, cache_path.as_ref()) {
-                let refs: Vec<Q4CacheEntry<'_>> = items
-                    .iter()
-                    .map(|t| Q4CacheEntry {
-                        name: t.name.as_str(),
-                        out_dim: t.out_dim,
-                        in_dim: t.in_dim,
-                        q4_data: t.q4.as_slice(),
-                        scales_bf16: t.scales.as_slice(),
-                    })
-                    .collect();
-                let _ = save_q4_cache(path, fp, &refs);
-            }
+        if !items.is_empty()
+            && let (Some(fp), Some(path)) = (cache_fp, cache_path.as_ref())
+        {
+            let refs: Vec<Q4CacheEntry<'_>> = items
+                .iter()
+                .map(|t| Q4CacheEntry {
+                    name: t.name.as_str(),
+                    out_dim: t.out_dim,
+                    in_dim: t.in_dim,
+                    q4_data: t.q4.as_slice(),
+                    scales_bf16: t.scales.as_slice(),
+                })
+                .collect();
+            let _ = save_q4_cache(path, fp, &refs);
         }
     }
 

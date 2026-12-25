@@ -92,14 +92,13 @@ impl CudaDeviceInfo {
 
 fn format_compute_cap(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some((major, minor)) = trimmed.split_once('.') {
-        if !major.is_empty()
-            && !minor.is_empty()
-            && major.chars().all(|c| c.is_ascii_digit())
-            && minor.chars().all(|c| c.is_ascii_digit())
-        {
-            return format!("sm_{major}{minor}");
-        }
+    if let Some((major, minor)) = trimmed.split_once('.')
+        && !major.is_empty()
+        && !minor.is_empty()
+        && major.chars().all(|c| c.is_ascii_digit())
+        && minor.chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("sm_{major}{minor}");
     }
     if trimmed.starts_with("sm_") {
         return trimmed.to_string();
@@ -256,7 +255,7 @@ pub trait DeviceBackend {
 mod ffi {
     use std::ffi::c_void;
 
-    extern "C" {
+    unsafe extern "C" {
         pub fn oktin_cuda_device_count() -> i32;
         pub fn oktin_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
         pub fn oktin_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
