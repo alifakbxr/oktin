@@ -114,8 +114,7 @@ fn test_edge_sidecar_http_openai_bridge_and_metering() {
     // 2. POST /v1/chat/completions without auth (Must return 401 Unauthorized)
     {
         let mut stream = TcpStream::connect(edge_addr).expect("connect");
-        let body =
-            "{\"model\":\"tiny-test-bf16\",\"messages\":[{\"role\":\"user\",\"content\":\"halo\"}]}";
+        let body = "{\"model\":\"tiny-test-bf16\",\"messages\":[{\"role\":\"user\",\"content\":\"halo\"}]}";
         let req = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),

@@ -10,7 +10,6 @@ pub mod speculative;
 
 pub use cpu_engine::{CpuLayer, CpuModelConfig, CpuResidentEngine, Rope};
 
-use oktin_hw::governor::read_psi_memory;
 use oktin_hw::HardwareProfile;
 use oktin_hw::governor::read_psi_memory;
 use oktin_kv::{KvBlockRole, KvCacheManager, KvQuantization};
