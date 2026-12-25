@@ -38,7 +38,7 @@ pub fn is_compiled() -> bool {
 #[cfg(feature = "rocm")]
 mod ffi {
     use std::ffi::c_void;
-    extern "C" {
+    unsafe extern "C" {
         pub fn oktin_hip_device_count() -> i32;
         pub fn oktin_hip_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
         pub fn oktin_hip_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;

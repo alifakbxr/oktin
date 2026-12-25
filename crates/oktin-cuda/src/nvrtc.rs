@@ -19,10 +19,10 @@ pub fn fnv1a_source_hash(src: &[u8]) -> u64 {
 
 /// Returns the default PTX cache directory (`$XDG_CACHE_HOME/oktin/kernels` or `~/.cache/...`).
 pub fn default_ptx_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("oktin").join("kernels");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("oktin").join("kernels");
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return PathBuf::from(home)
@@ -49,11 +49,7 @@ pub fn ptx_cache_path(cache_dir: &Path, arch: &str, kernel_src: &[u8]) -> PathBu
 /// Loads cached PTX bytes if present.
 pub fn load_cached_ptx(path: &Path) -> Option<Vec<u8>> {
     let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() {
-        None
-    } else {
-        Some(bytes)
-    }
+    if bytes.is_empty() { None } else { Some(bytes) }
 }
 
 /// Atomically writes compiled PTX bytes to the cache file via a unique `.tmp` + rename.
@@ -86,7 +82,7 @@ pub fn save_cached_ptx(path: &Path, ptx: &[u8]) -> io::Result<()> {
 #[cfg(all(unix, feature = "nvrtc"))]
 pub fn is_nvrtc_runtime_available() -> bool {
     use std::ffi::CString;
-    extern "C" {
+    unsafe extern "C" {
         fn dlopen(
             filename: *const std::os::raw::c_char,
             flags: std::os::raw::c_int,
@@ -126,7 +122,7 @@ pub fn compile_to_ptx_cached(
         return Ok(cached);
     }
 
-    extern "C" {
+    unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn dlclose(handle: *mut c_void) -> c_int;

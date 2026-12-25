@@ -119,7 +119,7 @@ pub(crate) const MIN_ROWS_PER_TASK: usize = 16;
 pub(crate) const DEFAULT_REPETITION_PENALTY: f32 = 1.12;
 pub(crate) const DEFAULT_REPETITION_WINDOW: usize = 128;
 
-pub use oktin_backend::math::{sample_logits, SamplingConfig};
+pub use oktin_backend::math::{SamplingConfig, sample_logits};
 
 /// Returns the number of worker threads used for CPU inference.
 ///

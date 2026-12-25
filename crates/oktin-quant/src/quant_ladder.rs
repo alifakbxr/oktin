@@ -89,10 +89,10 @@ impl QuantTier {
             return bulk.max(Self::Q6G64);
         }
         // Protect first 2 & last 2 transformer blocks (highest KL sensitivity).
-        if let Some(idx) = extract_layer_index(name) {
-            if idx < 2 || (total_layers >= 4 && idx + 2 >= total_layers) {
-                return bulk.upgrade();
-            }
+        if let Some(idx) = extract_layer_index(name)
+            && (idx < 2 || (total_layers >= 4 && idx + 2 >= total_layers))
+        {
+            return bulk.upgrade();
         }
         // Protect attention v_proj / o_proj when running Q4 or below.
         if bulk <= Self::Q4G64 && (name.contains("v_proj") || name.contains("o_proj")) {

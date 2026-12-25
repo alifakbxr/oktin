@@ -246,10 +246,10 @@ pub fn format_governor_status(
 pub fn default_socket_path() -> PathBuf {
     #[cfg(unix)]
     {
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            if !runtime_dir.trim().is_empty() {
-                return PathBuf::from(runtime_dir).join("oktin.sock");
-            }
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !runtime_dir.trim().is_empty()
+        {
+            return PathBuf::from(runtime_dir).join("oktin.sock");
         }
         PathBuf::from("/tmp/oktin.sock")
     }
@@ -366,10 +366,10 @@ impl IpcServer {
 
     pub fn bind_at<P: AsRef<Path>>(path: P) -> Result<Self, IpcError> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
         if path.exists() {
             fs::remove_file(&path)?;

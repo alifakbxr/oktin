@@ -7,7 +7,7 @@ pub mod hadamard_quant;
 pub mod quant;
 pub mod quant_ladder;
 
-pub use quant::{dot_i2s_row, dot_q4_g64_row, I2SMatrix, Q4Matrix, Q4_GROUP_SIZE};
+pub use quant::{I2SMatrix, Q4_GROUP_SIZE, Q4Matrix, dot_i2s_row, dot_q4_g64_row};
 
 /// Deterministic SplitMix64 PRNG for regenerating Rademacher `±1` signs from a `u64` seed.
 #[inline]
@@ -17,11 +17,7 @@ pub fn rademacher_sign(seed: u64, idx: usize) -> f32 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
-    if (x & 1) == 0 {
-        1.0
-    } else {
-        -1.0
-    }
+    if (x & 1) == 0 { 1.0 } else { -1.0 }
 }
 
 /// In-place normalized Fast Walsh-Hadamard Transform (`O(N log N)` add/sub only).

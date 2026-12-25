@@ -64,12 +64,11 @@ impl BpeTokenizer {
                     if let Some((a, b)) = s.split_once(' ') {
                         merges.insert((a.to_string(), b.to_string()), rank as u32);
                     }
-                } else if let Some(pair_arr) = merge_val.as_array() {
-                    if pair_arr.len() == 2 {
-                        if let (Some(a), Some(b)) = (pair_arr[0].as_str(), pair_arr[1].as_str()) {
-                            merges.insert((a.to_string(), b.to_string()), rank as u32);
-                        }
-                    }
+                } else if let Some(pair_arr) = merge_val.as_array()
+                    && pair_arr.len() == 2
+                    && let (Some(a), Some(b)) = (pair_arr[0].as_str(), pair_arr[1].as_str())
+                {
+                    merges.insert((a.to_string(), b.to_string()), rank as u32);
                 }
             }
         }
@@ -170,11 +169,11 @@ impl BpeTokenizer {
                 let mut best_rank = u32::MAX;
                 for i in 0..pieces.len().saturating_sub(1) {
                     let pair = (pieces[i].clone(), pieces[i + 1].clone());
-                    if let Some(&rank) = self.merges.get(&pair) {
-                        if rank < best_rank {
-                            best_rank = rank;
-                            best_pair = Some((i, pair));
-                        }
+                    if let Some(&rank) = self.merges.get(&pair)
+                        && rank < best_rank
+                    {
+                        best_rank = rank;
+                        best_pair = Some((i, pair));
                     }
                 }
 
@@ -220,11 +219,9 @@ impl BpeTokenizer {
                     raw_bytes.push(b' ');
                 }
                 for ch in piece.chars() {
-                    if uses_gpt2_space {
-                        if let Some(b) = gpt2_char_to_byte(ch) {
-                            raw_bytes.push(b);
-                            continue;
-                        }
+                    if uses_gpt2_space && let Some(b) = gpt2_char_to_byte(ch) {
+                        raw_bytes.push(b);
+                        continue;
                     }
                     let mut buf = [0u8; 4];
                     raw_bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());

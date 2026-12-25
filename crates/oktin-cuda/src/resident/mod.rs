@@ -19,8 +19,8 @@ mod speculative;
 pub use buffers::*;
 #[cfg(feature = "cuda")]
 pub use kv_store::{
-    cuda_l2_pin_window, cuda_l2_reset_window, cuda_sm_version, cuda_supports_tma_wgmma,
-    q4_unpack_magic_bf16, turbo_fwht_rotate_f32, MultiSeqKvPool,
+    MultiSeqKvPool, cuda_l2_pin_window, cuda_l2_reset_window, cuda_sm_version,
+    cuda_supports_tma_wgmma, q4_unpack_magic_bf16, turbo_fwht_rotate_f32,
 };
 
 #[cfg(feature = "cuda")]
@@ -81,6 +81,9 @@ pub struct ResidentCudaEngine {
     cuda_graph_head_exec: *mut c_void,
     use_cuda_graph: bool,
     pub cached_tokens: Vec<u32>,
+    host_logits_scratch: Vec<f32>,
+    host_hidden_scratch: Vec<f32>,
+    recent_unique_scratch: Vec<u32>,
     pub repetition_penalty: f32,
     pub repetition_window: usize,
     pub sampling: SamplingConfig,
@@ -272,6 +275,9 @@ impl ResidentCudaEngine {
             v_scales,
             kv_quant,
             cached_tokens: Vec::new(),
+            host_logits_scratch: Vec::new(),
+            host_hidden_scratch: Vec::new(),
+            recent_unique_scratch: Vec::with_capacity(128),
             repetition_penalty: 1.12,
             repetition_window: 128,
             sampling: SamplingConfig::default(),

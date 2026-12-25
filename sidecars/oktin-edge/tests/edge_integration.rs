@@ -1,7 +1,7 @@
 use oktin_edge::{CommercialGateway, EdgeServer, TenantProfile};
 use oktin_ipc::{
-    format_delta, format_done, format_models_list, format_pong, IpcServer, Method, ModelDescriptor,
-    Request, TokenUsage,
+    IpcServer, Method, ModelDescriptor, Request, TokenUsage, format_delta, format_done,
+    format_models_list, format_pong,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -19,56 +19,58 @@ fn temp_path(name: &str, ext: &str) -> PathBuf {
 }
 
 fn spawn_mock_ipc_daemon(server: IpcServer) {
-    thread::spawn(move || loop {
-        let Ok(mut stream) = server.accept() else {
-            break;
-        };
-        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            if let Ok(req) = Request::parse_ndjson_line(&line) {
-                match req.method {
-                    Method::Ping => {
-                        let _ = writeln!(stream, "{}", format_pong(&req.id));
+    thread::spawn(move || {
+        loop {
+            let Ok(mut stream) = server.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(req) = Request::parse_ndjson_line(&line) {
+                    match req.method {
+                        Method::Ping => {
+                            let _ = writeln!(stream, "{}", format_pong(&req.id));
+                        }
+                        Method::ModelsList => {
+                            let _ = writeln!(
+                                stream,
+                                "{}",
+                                format_models_list(
+                                    &req.id,
+                                    &[ModelDescriptor {
+                                        id: "tiny-test-bf16".to_string(),
+                                        context_len: 2048,
+                                        quantization: "Q4_G64".to_string(),
+                                    }]
+                                )
+                            );
+                        }
+                        Method::InferStream => {
+                            let _ = writeln!(stream, "{}", format_delta(&req.id, "ok "));
+                            let _ = writeln!(stream, "{}", format_delta(&req.id, "done"));
+                            let _ = writeln!(
+                                stream,
+                                "{}",
+                                format_done(
+                                    &req.id,
+                                    TokenUsage {
+                                        prompt_tokens: 8,
+                                        cached_tokens: 0,
+                                        output_tokens: 2,
+                                        ttft_ms: 5,
+                                    }
+                                )
+                            );
+                        }
+                        _ => {
+                            let _ = writeln!(stream, "{}", format_pong(&req.id));
+                        }
                     }
-                    Method::ModelsList => {
-                        let _ = writeln!(
-                            stream,
-                            "{}",
-                            format_models_list(
-                                &req.id,
-                                &[ModelDescriptor {
-                                    id: "tiny-test-bf16".to_string(),
-                                    context_len: 2048,
-                                    quantization: "Q4_G64".to_string(),
-                                }]
-                            )
-                        );
-                    }
-                    Method::InferStream => {
-                        let _ = writeln!(stream, "{}", format_delta(&req.id, "ok "));
-                        let _ = writeln!(stream, "{}", format_delta(&req.id, "done"));
-                        let _ = writeln!(
-                            stream,
-                            "{}",
-                            format_done(
-                                &req.id,
-                                TokenUsage {
-                                    prompt_tokens: 8,
-                                    cached_tokens: 0,
-                                    output_tokens: 2,
-                                    ttft_ms: 5,
-                                }
-                            )
-                        );
-                    }
-                    _ => {
-                        let _ = writeln!(stream, "{}", format_pong(&req.id));
-                    }
+                    let _ = stream.flush();
                 }
-                let _ = stream.flush();
+                line.clear();
             }
-            line.clear();
         }
     });
 }
@@ -112,8 +114,7 @@ fn test_edge_sidecar_http_openai_bridge_and_metering() {
     // 2. POST /v1/chat/completions without auth (Must return 401 Unauthorized)
     {
         let mut stream = TcpStream::connect(edge_addr).expect("connect");
-        let body =
-            "{\"model\":\"tiny-test-bf16\",\"messages\":[{\"role\":\"user\",\"content\":\"halo\"}]}";
+        let body = "{\"model\":\"tiny-test-bf16\",\"messages\":[{\"role\":\"user\",\"content\":\"halo\"}]}";
         let req = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),

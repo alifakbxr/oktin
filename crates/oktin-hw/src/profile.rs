@@ -3,9 +3,9 @@
 //! Probes OS, kernel capabilities, page/sector sizes, storage class, CPU ISA/topology,
 //! unified memory, and GPU preflights without assuming any feature exists.
 
-use crate::backend::{is_unified_memory_host, MetalPreflight, RocmPreflight, VulkanPreflight};
-use crate::governor::{detect_core_topology, CoreTopology, GovernorMode};
 use crate::HardwareProfile;
+use crate::backend::{MetalPreflight, RocmPreflight, VulkanPreflight, is_unified_memory_host};
+use crate::governor::{CoreTopology, GovernorMode, detect_core_topology};
 use std::fs;
 use std::path::Path;
 
@@ -245,7 +245,7 @@ pub struct ExecutionPlan {
 pub fn detect_page_size() -> usize {
     #[cfg(unix)]
     {
-        extern "C" {
+        unsafe extern "C" {
             fn sysconf(name: i32) -> isize;
         }
         #[cfg(target_os = "linux")]

@@ -163,10 +163,11 @@ impl VulkanPreflight {
                 if let Some((_, val)) = trimmed.split_once('=') {
                     cur_api = val.trim().to_string();
                 }
-            } else if cur_name.is_empty() && trimmed.starts_with("deviceName") {
-                if let Some((_, val)) = trimmed.split_once('=') {
-                    cur_name = val.trim().to_string();
-                }
+            } else if cur_name.is_empty()
+                && trimmed.starts_with("deviceName")
+                && let Some((_, val)) = trimmed.split_once('=')
+            {
+                cur_name = val.trim().to_string();
             }
         }
         flush(&mut devices, &mut cur_api, &mut cur_name);
@@ -204,10 +205,9 @@ impl VulkanPreflight {
         if let Ok(out) = std::process::Command::new("vulkaninfo")
             .arg("--summary")
             .output()
+            && out.status.success()
         {
-            if out.status.success() {
-                return Self::parse_vulkaninfo(&String::from_utf8_lossy(&out.stdout));
-            }
+            return Self::parse_vulkaninfo(&String::from_utf8_lossy(&out.stdout));
         }
         Self {
             available: false,
@@ -235,18 +235,17 @@ impl MetalPreflight {
         let mut metal_family = String::new();
         for line in output.lines() {
             let trimmed = line.trim();
-            if device_name.is_empty() {
-                if let Some(val) = trimmed.strip_prefix("Chipset Model:") {
-                    device_name = val.trim().to_string();
-                }
+            if device_name.is_empty()
+                && let Some(val) = trimmed.strip_prefix("Chipset Model:")
+            {
+                device_name = val.trim().to_string();
             }
-            if metal_family.is_empty() {
-                if let Some(val) = trimmed
+            if metal_family.is_empty()
+                && let Some(val) = trimmed
                     .strip_prefix("Metal Support:")
                     .or_else(|| trimmed.strip_prefix("Metal Family:"))
-                {
-                    metal_family = val.trim().to_string();
-                }
+            {
+                metal_family = val.trim().to_string();
             }
         }
         let available = !device_name.is_empty() && !metal_family.is_empty();
@@ -335,10 +334,10 @@ impl RocmPreflight {
 
     /// Probes the local host for AMD ROCm GPUs via `rocminfo`.
     pub fn detect() -> Self {
-        if let Ok(out) = std::process::Command::new("rocminfo").output() {
-            if out.status.success() {
-                return Self::parse_rocminfo(&String::from_utf8_lossy(&out.stdout));
-            }
+        if let Ok(out) = std::process::Command::new("rocminfo").output()
+            && out.status.success()
+        {
+            return Self::parse_rocminfo(&String::from_utf8_lossy(&out.stdout));
         }
         Self {
             available: false,
@@ -361,9 +360,11 @@ mod tests {
         assert!(BackendKind::Cpu.is_supported_on_current_host(false));
         assert!(BackendKind::Cuda.is_supported_on_current_host(true));
         assert!(!BackendKind::Metal.is_supported_on_current_host(true));
-        assert!(BackendKind::Metal
-            .unsupported_reason(true)
-            .contains("not enabled"));
+        assert!(
+            BackendKind::Metal
+                .unsupported_reason(true)
+                .contains("not enabled")
+        );
 
         let plan = StreamingPlan::compute(36, 100, 1000, 1500);
         assert_eq!(plan.resident_gpu_layers, 10);

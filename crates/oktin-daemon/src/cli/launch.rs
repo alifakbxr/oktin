@@ -29,19 +29,31 @@ pub fn cmd_launch(args: &[String]) {
         .unwrap_or("127.0.0.1:8080");
     match agent.as_deref() {
         Some("opencode") => {
-            println!("# Start Oktin:\noktin serve --device auto --quant q4\noktin-edge --bind {bind_addr} --no-auth-loopback\n");
-            println!("# OpenCode OpenAI-compatible env:\nexport OPENAI_BASE_URL={url}/v1\nexport OPENAI_API_KEY=oktin-local");
+            println!(
+                "# Start Oktin:\noktin serve --device auto --quant q4\noktin-edge --bind {bind_addr} --no-auth-loopback\n"
+            );
+            println!(
+                "# OpenCode OpenAI-compatible env:\nexport OPENAI_BASE_URL={url}/v1\nexport OPENAI_API_KEY=oktin-local"
+            );
         }
         Some("claude") => {
-            println!("# Start Oktin:\noktin serve --device auto --quant q4\noktin-edge --bind {bind_addr} --no-auth-loopback\n");
-            println!("# Claude Code Anthropic-compatible env:\nexport ANTHROPIC_BASE_URL={url}\nexport ANTHROPIC_AUTH_TOKEN=oktin-local");
+            println!(
+                "# Start Oktin:\noktin serve --device auto --quant q4\noktin-edge --bind {bind_addr} --no-auth-loopback\n"
+            );
+            println!(
+                "# Claude Code Anthropic-compatible env:\nexport ANTHROPIC_BASE_URL={url}\nexport ANTHROPIC_AUTH_TOKEN=oktin-local"
+            );
         }
         Some("pi" | "hermes" | "openclaw") => {
             let name = agent.unwrap_or_default();
-            println!("# Point {name} to Oktin local OpenAI-compatible gateway:\nexport OPENAI_BASE_URL={url}/v1\nexport OPENAI_API_KEY=oktin-local");
+            println!(
+                "# Point {name} to Oktin local OpenAI-compatible gateway:\nexport OPENAI_BASE_URL={url}/v1\nexport OPENAI_API_KEY=oktin-local"
+            );
         }
         _ => {
-            eprintln!("Usage: oktin launch <opencode|claude|pi|hermes|openclaw> [--url http://127.0.0.1:8080]");
+            eprintln!(
+                "Usage: oktin launch <opencode|claude|pi|hermes|openclaw> [--url http://127.0.0.1:8080]"
+            );
             process::exit(1);
         }
     }

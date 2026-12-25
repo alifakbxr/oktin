@@ -40,7 +40,7 @@ pub fn is_compiled() -> bool {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod ffi {
     use std::ffi::c_char;
-    extern "C" {
+    unsafe extern "C" {
         pub fn oktin_metal_init(msl_source: *const c_char) -> i32;
         pub fn oktin_metal_available() -> i32;
         pub fn oktin_metal_recommended_working_set_bytes() -> u64;

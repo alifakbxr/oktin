@@ -2,7 +2,7 @@
 use std::ffi::c_void;
 
 #[cfg(feature = "cuda")]
-extern "C" {
+unsafe extern "C" {
     pub(super) fn oktin_cuda_malloc(dev_ptr: *mut *mut c_void, bytes: usize) -> i32;
     pub(super) fn oktin_cuda_free(dev_ptr: *mut c_void) -> i32;
     pub(super) fn oktin_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;

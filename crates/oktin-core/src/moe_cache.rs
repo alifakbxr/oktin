@@ -161,9 +161,11 @@ mod tests {
     fn test_dense_bypass_and_sparse_moe_eam_hobbit() {
         let mut dense = MoeExpertCache::new(false, 8);
         assert!(dense.is_bypassed());
-        assert!(dense
-            .record_activation(0, 1, 0.9, TrimLevel::Normal)
-            .is_none());
+        assert!(
+            dense
+                .record_activation(0, 1, 0.9, TrimLevel::Normal)
+                .is_none()
+        );
         assert!(dense.predict_prefetch(1, 2).is_empty());
 
         let mut moe = MoeExpertCache::new(true, 4);

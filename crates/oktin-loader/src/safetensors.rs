@@ -178,65 +178,65 @@ impl SafeTensorsLoader {
             quantization_method: None,
         };
 
-        if let Some(first_shard) = shard_paths.first() {
-            if let Some(parent) = first_shard.parent() {
-                let config_path = parent.join("config.json");
-                if let Ok(cfg_text) = fs::read_to_string(config_path) {
-                    if let Ok(JsonValue::Object(cfg)) = parse_json(&cfg_text) {
-                        metadata.hidden_size = cfg
-                            .get("hidden_size")
-                            .and_then(JsonValue::as_u64)
-                            .unwrap_or(0) as u32;
-                        metadata.layer_count = cfg
-                            .get("num_hidden_layers")
-                            .and_then(JsonValue::as_u64)
-                            .unwrap_or(0) as u32;
-                        metadata.vocab_size = cfg
-                            .get("vocab_size")
-                            .and_then(JsonValue::as_u64)
-                            .unwrap_or(0) as u32;
-                        metadata.num_attention_heads =
-                            cfg.get("num_attention_heads")
-                                .and_then(JsonValue::as_u64)
-                                .unwrap_or(0) as u32;
-                        metadata.num_key_value_heads =
-                            cfg.get("num_key_value_heads")
-                                .and_then(JsonValue::as_u64)
-                                .unwrap_or(0) as u32;
-                        metadata.intermediate_size =
-                            cfg.get("intermediate_size")
-                                .and_then(JsonValue::as_u64)
-                                .unwrap_or(0) as u32;
-                        if let Some(eps) = cfg.get("rms_norm_eps").and_then(JsonValue::as_f64) {
-                            metadata.rms_norm_eps = eps as f32;
-                        }
-                        if let Some(theta) = cfg.get("rope_theta").and_then(JsonValue::as_f64) {
-                            metadata.rope_theta = theta as f32;
-                        }
-                        metadata.bos_token_id = cfg
-                            .get("bos_token_id")
-                            .and_then(JsonValue::as_u64)
-                            .map(|v| v as u32);
-                        metadata.eos_token_id = cfg.get("eos_token_id").and_then(|v| {
-                            v.as_u64().map(|n| n as u32).or_else(|| {
-                                v.as_array()
-                                    .and_then(|arr| arr.first())
-                                    .and_then(JsonValue::as_u64)
-                                    .map(|n| n as u32)
-                            })
-                        });
-                        metadata.max_position_embeddings = cfg
-                            .get("max_position_embeddings")
-                            .and_then(JsonValue::as_u64)
-                            .map(|v| v as u32);
-                        metadata.quantization_method = cfg
-                            .get("quantization_config")
-                            .and_then(JsonValue::as_object)
-                            .and_then(|q| q.get("quant_method"))
-                            .and_then(JsonValue::as_str)
-                            .map(str::to_string);
-                    }
+        if let Some(first_shard) = shard_paths.first()
+            && let Some(parent) = first_shard.parent()
+        {
+            let config_path = parent.join("config.json");
+            if let Ok(cfg_text) = fs::read_to_string(config_path)
+                && let Ok(JsonValue::Object(cfg)) = parse_json(&cfg_text)
+            {
+                metadata.hidden_size = cfg
+                    .get("hidden_size")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as u32;
+                metadata.layer_count = cfg
+                    .get("num_hidden_layers")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as u32;
+                metadata.vocab_size = cfg
+                    .get("vocab_size")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as u32;
+                metadata.num_attention_heads = cfg
+                    .get("num_attention_heads")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as u32;
+                metadata.num_key_value_heads = cfg
+                    .get("num_key_value_heads")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as u32;
+                metadata.intermediate_size = cfg
+                    .get("intermediate_size")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0) as u32;
+                if let Some(eps) = cfg.get("rms_norm_eps").and_then(JsonValue::as_f64) {
+                    metadata.rms_norm_eps = eps as f32;
                 }
+                if let Some(theta) = cfg.get("rope_theta").and_then(JsonValue::as_f64) {
+                    metadata.rope_theta = theta as f32;
+                }
+                metadata.bos_token_id = cfg
+                    .get("bos_token_id")
+                    .and_then(JsonValue::as_u64)
+                    .map(|v| v as u32);
+                metadata.eos_token_id = cfg.get("eos_token_id").and_then(|v| {
+                    v.as_u64().map(|n| n as u32).or_else(|| {
+                        v.as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(JsonValue::as_u64)
+                            .map(|n| n as u32)
+                    })
+                });
+                metadata.max_position_embeddings = cfg
+                    .get("max_position_embeddings")
+                    .and_then(JsonValue::as_u64)
+                    .map(|v| v as u32);
+                metadata.quantization_method = cfg
+                    .get("quantization_config")
+                    .and_then(JsonValue::as_object)
+                    .and_then(|q| q.get("quant_method"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
             }
         }
 

@@ -924,8 +924,8 @@ mod runtime {
 
 #[cfg(feature = "vulkan")]
 pub use runtime::{
-    kv_bytes_for_mode, VulkanComputeDevice, VulkanResidentLayer, VulkanResidentModel,
-    VulkanResidentWeight, VulkanTransformerLayer, VulkanTransformerModel, ALL_SPIRV_MODULES,
+    ALL_SPIRV_MODULES, VulkanComputeDevice, VulkanResidentLayer, VulkanResidentModel,
+    VulkanResidentWeight, VulkanTransformerLayer, VulkanTransformerModel, kv_bytes_for_mode,
 };
 
 #[cfg(test)]

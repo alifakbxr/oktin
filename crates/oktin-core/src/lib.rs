@@ -10,12 +10,12 @@ pub mod speculative;
 
 pub use cpu_engine::{CpuLayer, CpuModelConfig, CpuResidentEngine, Rope};
 
-use oktin_hw::governor::read_psi_memory;
 use oktin_hw::HardwareProfile;
+use oktin_hw::governor::read_psi_memory;
 use oktin_kv::{KvBlockRole, KvCacheManager, KvQuantization};
 use oktin_loader::{AdviceHint, MappedModel, ModelFormatLoader, TensorDtype, TensorEntry};
 use std::fmt;
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 
 type PoolJob = Box<dyn FnOnce() + Send>;
@@ -38,17 +38,19 @@ impl PersistentPool {
             let rx = Arc::new(Mutex::new(rx));
             for _ in 0..workers {
                 let rx_clone = Arc::clone(&rx);
-                thread::spawn(move || loop {
-                    let job = {
-                        let guard = match rx_clone.lock() {
-                            Ok(g) => g,
-                            Err(_) => break,
+                thread::spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = match rx_clone.lock() {
+                                Ok(g) => g,
+                                Err(_) => break,
+                            };
+                            guard.recv()
                         };
-                        guard.recv()
-                    };
-                    match job {
-                        Ok(task) => task(),
-                        Err(_) => break,
+                        match job {
+                            Ok(task) => task(),
+                            Err(_) => break,
+                        }
                     }
                 });
             }
@@ -133,129 +135,137 @@ impl PersistentPool {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_bf16_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    let n = vec.len().min(row_bytes.len() / 2);
-    let mut i = 0usize;
-    let mut acc = _mm256_setzero_ps();
-    let raw_ptr = row_bytes.as_ptr();
-    let vec_ptr = vec.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = vec.len().min(row_bytes.len() / 2);
+        let mut i = 0usize;
+        let mut acc = _mm256_setzero_ps();
+        let raw_ptr = row_bytes.as_ptr();
+        let vec_ptr = vec.as_ptr();
 
-    while i + 8 <= n {
-        let halfs = _mm_loadu_si128(raw_ptr.add(i * 2) as *const __m128i);
-        let ints = _mm256_cvtepu16_epi32(halfs);
-        let shifted = _mm256_slli_epi32(ints, 16);
-        let w_ps = _mm256_castsi256_ps(shifted);
-        let v_ps = _mm256_loadu_ps(vec_ptr.add(i));
-        acc = _mm256_fmadd_ps(w_ps, v_ps, acc);
-        i += 8;
-    }
+        while i + 8 <= n {
+            let halfs = _mm_loadu_si128(raw_ptr.add(i * 2) as *const __m128i);
+            let ints = _mm256_cvtepu16_epi32(halfs);
+            let shifted = _mm256_slli_epi32(ints, 16);
+            let w_ps = _mm256_castsi256_ps(shifted);
+            let v_ps = _mm256_loadu_ps(vec_ptr.add(i));
+            acc = _mm256_fmadd_ps(w_ps, v_ps, acc);
+            i += 8;
+        }
 
-    let mut buf = [0.0f32; 8];
-    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
-    let mut sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
-    while i < n {
-        let b0 = *raw_ptr.add(i * 2);
-        let b1 = *raw_ptr.add(i * 2 + 1);
-        sum += bf16_to_f32(u16::from_le_bytes([b0, b1])) * *vec_ptr.add(i);
-        i += 1;
+        let mut buf = [0.0f32; 8];
+        _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+        let mut sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
+        while i < n {
+            let b0 = *raw_ptr.add(i * 2);
+            let b1 = *raw_ptr.add(i * 2 + 1);
+            sum += bf16_to_f32(u16::from_le_bytes([b0, b1])) * *vec_ptr.add(i);
+            i += 1;
+        }
+        sum
     }
-    sum
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_f32_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    let n = vec.len().min(row_bytes.len() / 4);
-    let mut i = 0usize;
-    let mut acc = _mm256_setzero_ps();
-    let raw_ptr = row_bytes.as_ptr() as *const f32;
-    let vec_ptr = vec.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = vec.len().min(row_bytes.len() / 4);
+        let mut i = 0usize;
+        let mut acc = _mm256_setzero_ps();
+        let raw_ptr = row_bytes.as_ptr() as *const f32;
+        let vec_ptr = vec.as_ptr();
 
-    while i + 8 <= n {
-        let w_ps = _mm256_loadu_ps(raw_ptr.add(i));
-        let v_ps = _mm256_loadu_ps(vec_ptr.add(i));
-        acc = _mm256_fmadd_ps(w_ps, v_ps, acc);
-        i += 8;
-    }
+        while i + 8 <= n {
+            let w_ps = _mm256_loadu_ps(raw_ptr.add(i));
+            let v_ps = _mm256_loadu_ps(vec_ptr.add(i));
+            acc = _mm256_fmadd_ps(w_ps, v_ps, acc);
+            i += 8;
+        }
 
-    let mut buf = [0.0f32; 8];
-    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
-    let mut sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
-    while i < n {
-        let b_off = i * 4;
-        let w = f32::from_le_bytes([
-            row_bytes[b_off],
-            row_bytes[b_off + 1],
-            row_bytes[b_off + 2],
-            row_bytes[b_off + 3],
-        ]);
-        sum += w * *vec_ptr.add(i);
-        i += 1;
+        let mut buf = [0.0f32; 8];
+        _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+        let mut sum = buf[0] + buf[1] + buf[2] + buf[3] + buf[4] + buf[5] + buf[6] + buf[7];
+        while i < n {
+            let b_off = i * 4;
+            let w = f32::from_le_bytes([
+                row_bytes[b_off],
+                row_bytes[b_off + 1],
+                row_bytes[b_off + 2],
+                row_bytes[b_off + 3],
+            ]);
+            sum += w * *vec_ptr.add(i);
+            i += 1;
+        }
+        sum
     }
-    sum
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_bf16_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    let n = vec.len().min(row_bytes.len() / 2);
-    let mut i = 0usize;
-    let mut acc = _mm512_setzero_ps();
-    let raw_ptr = row_bytes.as_ptr();
-    let vec_ptr = vec.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = vec.len().min(row_bytes.len() / 2);
+        let mut i = 0usize;
+        let mut acc = _mm512_setzero_ps();
+        let raw_ptr = row_bytes.as_ptr();
+        let vec_ptr = vec.as_ptr();
 
-    while i + 16 <= n {
-        let halfs = _mm256_loadu_si256(raw_ptr.add(i * 2) as *const __m256i);
-        let ints = _mm512_cvtepu16_epi32(halfs);
-        let shifted = _mm512_slli_epi32(ints, 16);
-        let w_ps = _mm512_castsi512_ps(shifted);
-        let v_ps = _mm512_loadu_ps(vec_ptr.add(i));
-        acc = _mm512_fmadd_ps(w_ps, v_ps, acc);
-        i += 16;
-    }
+        while i + 16 <= n {
+            let halfs = _mm256_loadu_si256(raw_ptr.add(i * 2) as *const __m256i);
+            let ints = _mm512_cvtepu16_epi32(halfs);
+            let shifted = _mm512_slli_epi32(ints, 16);
+            let w_ps = _mm512_castsi512_ps(shifted);
+            let v_ps = _mm512_loadu_ps(vec_ptr.add(i));
+            acc = _mm512_fmadd_ps(w_ps, v_ps, acc);
+            i += 16;
+        }
 
-    let mut sum = _mm512_reduce_add_ps(acc);
-    while i < n {
-        let b0 = *raw_ptr.add(i * 2);
-        let b1 = *raw_ptr.add(i * 2 + 1);
-        sum += bf16_to_f32(u16::from_le_bytes([b0, b1])) * *vec_ptr.add(i);
-        i += 1;
+        let mut sum = _mm512_reduce_add_ps(acc);
+        while i < n {
+            let b0 = *raw_ptr.add(i * 2);
+            let b1 = *raw_ptr.add(i * 2 + 1);
+            sum += bf16_to_f32(u16::from_le_bytes([b0, b1])) * *vec_ptr.add(i);
+            i += 1;
+        }
+        sum
     }
-    sum
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_f32_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    let n = vec.len().min(row_bytes.len() / 4);
-    let mut i = 0usize;
-    let mut acc = _mm512_setzero_ps();
-    let raw_ptr = row_bytes.as_ptr() as *const f32;
-    let vec_ptr = vec.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = vec.len().min(row_bytes.len() / 4);
+        let mut i = 0usize;
+        let mut acc = _mm512_setzero_ps();
+        let raw_ptr = row_bytes.as_ptr() as *const f32;
+        let vec_ptr = vec.as_ptr();
 
-    while i + 16 <= n {
-        let w_ps = _mm512_loadu_ps(raw_ptr.add(i));
-        let v_ps = _mm512_loadu_ps(vec_ptr.add(i));
-        acc = _mm512_fmadd_ps(w_ps, v_ps, acc);
-        i += 16;
-    }
+        while i + 16 <= n {
+            let w_ps = _mm512_loadu_ps(raw_ptr.add(i));
+            let v_ps = _mm512_loadu_ps(vec_ptr.add(i));
+            acc = _mm512_fmadd_ps(w_ps, v_ps, acc);
+            i += 16;
+        }
 
-    let mut sum = _mm512_reduce_add_ps(acc);
-    while i < n {
-        let b_off = i * 4;
-        let w = f32::from_le_bytes([
-            row_bytes[b_off],
-            row_bytes[b_off + 1],
-            row_bytes[b_off + 2],
-            row_bytes[b_off + 3],
-        ]);
-        sum += w * *vec_ptr.add(i);
-        i += 1;
+        let mut sum = _mm512_reduce_add_ps(acc);
+        while i < n {
+            let b_off = i * 4;
+            let w = f32::from_le_bytes([
+                row_bytes[b_off],
+                row_bytes[b_off + 1],
+                row_bytes[b_off + 2],
+                row_bytes[b_off + 3],
+            ]);
+            sum += w * *vec_ptr.add(i);
+            i += 1;
+        }
+        sum
     }
-    sum
 }
 
 mod math_ops;
@@ -424,13 +434,13 @@ impl TransformerEngine {
     /// Estimates working memory footprint before allocating KV blocks or executing tensor ops.
     pub fn pre_flight_check(&self, token_count: usize) -> Result<(), EngineError> {
         // Check Linux PSI stall pressure
-        if let Some(psi) = read_linux_memory_psi() {
-            if psi >= self.psi_threshold {
-                return Err(EngineError::MemoryPressureThrottled {
-                    psi_avg10: psi,
-                    threshold: self.psi_threshold,
-                });
-            }
+        if let Some(psi) = read_linux_memory_psi()
+            && psi >= self.psi_threshold
+        {
+            return Err(EngineError::MemoryPressureThrottled {
+                psi_avg10: psi,
+                threshold: self.psi_threshold,
+            });
         }
 
         // Estimate footprint: K + V across all transformer layers (f32 fallback layout)
@@ -1126,7 +1136,7 @@ impl TransformerEngine {
                     .tokens
                     .iter()
                     .zip(prompt_tokens.iter())
-                    .take_while(|(&a, &b)| a == b)
+                    .take_while(|&(&a, &b)| a == b)
                     .count();
                 // Ensure common_len strictly less than prompt_tokens.len() so we still emit next token
                 let max_reuse = prompt_tokens.len().saturating_sub(1);

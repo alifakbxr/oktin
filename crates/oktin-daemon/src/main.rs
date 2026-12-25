@@ -1,10 +1,10 @@
 use oktin_cuda::{CudaDeviceInfo, DeviceMode, VramBudget};
 use oktin_daemon::{
-    discover_installed_models, load_optional_model_auto, resolve_model_file, serve_server,
-    DaemonState,
+    DaemonState, discover_installed_models, load_optional_model_auto, resolve_model_file,
+    serve_server,
 };
 use oktin_hw::HardwareProfile;
-use oktin_ipc::{default_socket_path, extract_json_string, IpcClient, IpcServer, Method, Request};
+use oktin_ipc::{IpcClient, IpcServer, Method, Request, default_socket_path, extract_json_string};
 use oktin_loader::open_model_auto;
 use oktin_protocol::clean_debug_tags;
 use std::env;
@@ -19,15 +19,11 @@ use std::time::{Duration, Instant};
 mod cli;
 use cli::bench::cmd_bench;
 use cli::cache::cmd_cache;
-use cli::health::cmd_health;
 use cli::help::{print_command_help, print_usage};
 use cli::launch::cmd_launch;
-use cli::metrics::cmd_metrics;
-use cli::monitor::cmd_monitor;
+use cli::ops::{cmd_health, cmd_metrics, cmd_monitor, cmd_runs, cmd_schema};
 use cli::parity::cmd_parity;
 use cli::parse_flag_value;
-use cli::runs::cmd_runs;
-use cli::schema::cmd_schema;
 use cli::zdr::cmd_zdr;
 
 use cli::doctor::{cmd_doctor, cmd_profile, parse_zdr_policy};
@@ -42,7 +38,8 @@ fn cmd_up(args: &[String]) {
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
     if args.iter().any(|a| a == "--verify-cache") {
-        std::env::set_var("OKTIN_VERIFY_CACHE", "1");
+        // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
+        unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
     }
     let model_path = parse_flag_value(args, "--model").map(PathBuf::from);
     let device_mode = parse_flag_value(args, "--device")
@@ -216,222 +213,211 @@ fn cmd_up(args: &[String]) {
     println!("Parallel Slots     : {parallel_slots} (BatchScheduler RAII active)");
     let _ = state.batch_scheduler.stats();
 
-    if device_mode == DeviceMode::Cpu && use_q4 {
-        if let Some(ref loader) = state.model {
-            if matches!(
-                quant_policy,
-                oktin_core::cpu_engine::CpuQuantPolicy::Auto(_)
-            ) {
-                let total_params: u64 = loader
-                    .tensor_entries()
-                    .iter()
-                    .map(|e| {
-                        e.shape
-                            .iter()
-                            .copied()
-                            .fold(1u64, |a, b| a.saturating_mul(b as u64))
-                    })
-                    .sum();
-                let dev_profile =
-                    oktin_hw::profile::OktinDeviceProfile::detect(governor_mode, None);
-                let hot_ram_mb = state.profile.budget.hot_ram_budget_mb;
-                let fit =
-                    oktin_quant::quant_ladder::plan_exact_fit_bpw(total_params, hot_ram_mb, 256);
-                let chosen = fit
-                    .bulk_tier
-                    .max(oktin_quant::quant_ladder::QuantTier::Q4G64);
-                quant_policy = oktin_core::cpu_engine::CpuQuantPolicy::Auto(chosen);
+    if device_mode == DeviceMode::Cpu
+        && use_q4
+        && let Some(ref loader) = state.model
+    {
+        if matches!(
+            quant_policy,
+            oktin_core::cpu_engine::CpuQuantPolicy::Auto(_)
+        ) {
+            let total_params: u64 = loader
+                .tensor_entries()
+                .iter()
+                .map(|e| {
+                    e.shape
+                        .iter()
+                        .copied()
+                        .fold(1u64, |a, b| a.saturating_mul(b as u64))
+                })
+                .sum();
+            let dev_profile = oktin_hw::profile::OktinDeviceProfile::detect(governor_mode, None);
+            let hot_ram_mb = state.profile.budget.hot_ram_budget_mb;
+            let fit = oktin_quant::quant_ladder::plan_exact_fit_bpw(total_params, hot_ram_mb, 256);
+            let chosen = fit
+                .bulk_tier
+                .max(oktin_quant::quant_ladder::QuantTier::Q4G64);
+            quant_policy = oktin_core::cpu_engine::CpuQuantPolicy::Auto(chosen);
+            println!(
+                "Exact-Fit Profile  : {} ({:.2} bpw eff, ~{} MB est / {} MB hot RAM, page={}B, storage={:?})",
+                chosen.as_str(),
+                fit.effective_bpw,
+                fit.estimated_weight_mb,
+                hot_ram_mb,
+                dev_profile.page_size,
+                dev_profile.storage_class
+            );
+        }
+        let label = quant_policy.label();
+        println!("Quantizing model weights to CPU {label} (max_seq=2048)...");
+        match oktin_core::CpuResidentEngine::load_with_policy(loader.as_ref(), 2048, quant_policy) {
+            Ok(mut ce) => {
+                if use_turbo_kv {
+                    ce.set_turbo_kv(true);
+                    println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT over k8v4)");
+                }
+                let mb = ce.memory_bytes() / (1024 * 1024);
                 println!(
-                    "Exact-Fit Profile  : {} ({:.2} bpw eff, ~{} MB est / {} MB hot RAM, page={}B, storage={:?})",
-                    chosen.as_str(),
-                    fit.effective_bpw,
-                    fit.estimated_weight_mb,
-                    hot_ram_mb,
-                    dev_profile.page_size,
-                    dev_profile.storage_class
+                    "CPU {label} engine ready: {mb} MiB RAM ({} threads, {} layers)",
+                    oktin_core::cpu_engine::cpu_threads(),
+                    ce.layers.len()
                 );
+                state.set_cpu_q4_engine(ce);
             }
-            let label = quant_policy.label();
-            println!("Quantizing model weights to CPU {label} (max_seq=2048)...");
-            match oktin_core::CpuResidentEngine::load_with_policy(
-                loader.as_ref(),
-                2048,
-                quant_policy,
-            ) {
-                Ok(mut ce) => {
-                    if use_turbo_kv {
-                        ce.set_turbo_kv(true);
-                        println!("KV Cache Quant     : turbo (Fast-TurboQuant FWHT over k8v4)");
-                    }
-                    let mb = ce.memory_bytes() / (1024 * 1024);
-                    println!(
-                        "CPU {label} engine ready: {mb} MiB RAM ({} threads, {} layers)",
-                        oktin_core::cpu_engine::cpu_threads(),
-                        ce.layers.len()
-                    );
-                    state.set_cpu_q4_engine(ce);
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Warning: CPU {label} load failed ({err}); falling back to BF16 mmap."
-                    );
-                }
+            Err(err) => {
+                eprintln!("Warning: CPU {label} load failed ({err}); falling back to BF16 mmap.");
             }
         }
     }
 
     #[cfg(feature = "cuda")]
-    if device_mode == DeviceMode::Gpu || device_mode == DeviceMode::Hybrid {
-        if let Some(ref loader) = state.model {
-            if explicit_kv_quant.is_none() && gpu_layer_override.is_none() {
-                if let Some(cal) = oktin_daemon::calibrate::load_calibration(&model_name) {
-                    if let Some(q) = oktin_protocol::KvMode::parse(&cal.kv_quant) {
-                        kv_quant = q;
-                    }
-                    if cal.gpu_layers > 0
-                        && cal.gpu_layers <= loader.metadata().layer_count as usize
-                    {
-                        gpu_layer_override = Some(cal.gpu_layers);
-                    }
-                    println!(
-                        "Loaded calibration profile for '{}' (gpu_layers={}, kv_quant={})",
-                        cal.model, cal.gpu_layers, cal.kv_quant
-                    );
-                }
+    if (device_mode == DeviceMode::Gpu || device_mode == DeviceMode::Hybrid)
+        && let Some(ref loader) = state.model
+    {
+        if explicit_kv_quant.is_none()
+            && gpu_layer_override.is_none()
+            && let Some(cal) = oktin_daemon::calibrate::load_calibration(&model_name)
+        {
+            if let Some(q) = oktin_protocol::KvMode::parse(&cal.kv_quant) {
+                kv_quant = q;
             }
-            let label = if use_q4 { "Q4_G64 (in-situ)" } else { "BF16" };
-            let total_layers = loader.metadata().layer_count as usize;
-            let max_seq = if use_q4 { 2048 } else { 1024 };
-            let gpu_limit = if device_mode == DeviceMode::Hybrid
-                || (device_mode == DeviceMode::Gpu && gpu_layer_override.is_none())
-            {
-                let gpu_info = CudaDeviceInfo::detect();
-                let meta = loader.metadata();
-                let h = meta.hidden_size as u64;
-                let vocab = meta.vocab_size as u64;
-                let inter = if meta.intermediate_size > 0 {
-                    meta.intermediate_size as u64
-                } else {
-                    h * 3
-                };
-                let n_heads = meta.num_attention_heads.max(1) as u64;
-                let n_kv = if meta.num_key_value_heads > 0 {
-                    meta.num_key_value_heads as u64
-                } else {
-                    n_heads
-                };
-                let head_dim = (h / n_heads).max(1);
-                let kv_dim = n_kv * head_dim;
-                let b_per_w_scaled = if use_q4 { 53125u64 } else { 200000u64 }; // /100_000 bytes/weight
-                let weights_per_layer =
-                    (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
-                let kv_per_layer = match kv_quant {
-                    oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
-                        (3 * (max_seq as u64) * kv_dim) / 2
-                    }
-                    oktin_protocol::KvMode::Q8 => 2 * (max_seq as u64) * kv_dim,
-                    oktin_protocol::KvMode::Bf16 => 4 * (max_seq as u64) * kv_dim,
-                };
-                let has_untied_lm_head = loader
-                    .tensor_entries()
-                    .iter()
-                    .any(|e| e.name == "lm_head.weight");
-                let embed_mult = if has_untied_lm_head { 2u64 } else { 1u64 };
-                let base_embed_mb =
-                    ((embed_mult * vocab * h * b_per_w_scaled / 100_000) / (1024 * 1024)) + 128;
-                let vram = VramBudget::from_info_with_rounding(&gpu_info, base_embed_mb);
-                let mb_per_layer = ((weights_per_layer + kv_per_layer) / (1024 * 1024)).max(1);
-                let (auto_gpu, _) = vram.plan_layer_offload_guarded(total_layers, mb_per_layer);
-                if device_mode == DeviceMode::Gpu && auto_gpu >= total_layers {
-                    None
-                } else {
-                    if device_mode == DeviceMode::Gpu {
-                        println!(
-                            "Auto-hybrid: full model exceeds usable VRAM ({} MiB); offloading {auto_gpu}/{total_layers} layers to GPU and {} to CPU.",
-                            vram.usable_vram_mb,
-                            total_layers.saturating_sub(auto_gpu)
-                        );
-                    }
-                    Some(gpu_layer_override.unwrap_or(auto_gpu.min(total_layers)))
-                }
-            } else {
-                gpu_layer_override
-            };
+            if cal.gpu_layers > 0 && cal.gpu_layers <= loader.metadata().layer_count as usize {
+                gpu_layer_override = Some(cal.gpu_layers);
+            }
             println!(
-                "Uploading model weights to {} ({label}, max_seq={max_seq}, gpu_layers={})...",
-                device_mode.as_str().to_uppercase(),
-                gpu_limit.unwrap_or(total_layers)
+                "Loaded calibration profile for '{}' (gpu_layers={}, kv_quant={})",
+                cal.model, cal.gpu_layers, cal.kv_quant
             );
-            let cache_tag = if use_q4 && use_q4_cache {
-                Some(model_name.as_str())
+        }
+        let label = if use_q4 { "Q4_G64 (in-situ)" } else { "BF16" };
+        let total_layers = loader.metadata().layer_count as usize;
+        let max_seq = if use_q4 { 2048 } else { 1024 };
+        let gpu_limit = if device_mode == DeviceMode::Hybrid
+            || (device_mode == DeviceMode::Gpu && gpu_layer_override.is_none())
+        {
+            let gpu_info = CudaDeviceInfo::detect();
+            let meta = loader.metadata();
+            let h = meta.hidden_size as u64;
+            let vocab = meta.vocab_size as u64;
+            let inter = if meta.intermediate_size > 0 {
+                meta.intermediate_size as u64
             } else {
-                None
+                h * 3
             };
-            let t_load = std::time::Instant::now();
-            match oktin_daemon::cuda_loader::load_resident_cuda_with_options(
-                loader.as_ref(),
-                max_seq,
-                use_q4,
-                gpu_limit,
-                kv_quant,
-                cache_tag,
-            ) {
-                Ok(ce) => {
-                    let load_ms = t_load.elapsed().as_millis();
-                    let vram_mb = ce.total_vram_bytes() / (1024 * 1024);
-                    let kv_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
+            let n_heads = meta.num_attention_heads.max(1) as u64;
+            let n_kv = if meta.num_key_value_heads > 0 {
+                meta.num_key_value_heads as u64
+            } else {
+                n_heads
+            };
+            let head_dim = (h / n_heads).max(1);
+            let kv_dim = n_kv * head_dim;
+            let b_per_w_scaled = if use_q4 { 53125u64 } else { 200000u64 }; // /100_000 bytes/weight
+            let weights_per_layer =
+                (h * h + 2 * h * kv_dim + h * h + 3 * h * inter) * b_per_w_scaled / 100_000;
+            let kv_per_layer = match kv_quant {
+                oktin_protocol::KvMode::K8V4 | oktin_protocol::KvMode::Turbo => {
+                    (3 * (max_seq as u64) * kv_dim) / 2
+                }
+                oktin_protocol::KvMode::Q8 => 2 * (max_seq as u64) * kv_dim,
+                oktin_protocol::KvMode::Bf16 => 4 * (max_seq as u64) * kv_dim,
+            };
+            let has_untied_lm_head = loader
+                .tensor_entries()
+                .iter()
+                .any(|e| e.name == "lm_head.weight");
+            let embed_mult = if has_untied_lm_head { 2u64 } else { 1u64 };
+            let base_embed_mb =
+                ((embed_mult * vocab * h * b_per_w_scaled / 100_000) / (1024 * 1024)) + 128;
+            let vram = VramBudget::from_info_with_rounding(&gpu_info, base_embed_mb);
+            let mb_per_layer = ((weights_per_layer + kv_per_layer) / (1024 * 1024)).max(1);
+            let (auto_gpu, _) = vram.plan_layer_offload_guarded(total_layers, mb_per_layer);
+            if device_mode == DeviceMode::Gpu && auto_gpu >= total_layers {
+                None
+            } else {
+                if device_mode == DeviceMode::Gpu {
                     println!(
-                        "CUDA engine ready in {load_ms} ms: {vram_mb} MiB VRAM (KV: {kv_mb:.1} MiB {:?}, {} GPU / {} CPU layers, {label})",
-                        ce.kv_quant,
-                        ce.layers.len(),
-                        ce.cpu_layer_count()
+                        "Auto-hybrid: full model exceeds usable VRAM ({} MiB); offloading {auto_gpu}/{total_layers} layers to GPU and {} to CPU.",
+                        vram.usable_vram_mb,
+                        total_layers.saturating_sub(auto_gpu)
                     );
-                    state.set_cuda_engine(ce);
-                    if let Some(ref dpath) = draft_model_path {
-                        match load_optional_model_auto(Some(dpath)) {
-                            Ok((Some(dloader), _, dname)) => {
-                                let dtag = if use_q4 && use_q4_cache {
-                                    Some(dname.as_str())
-                                } else {
-                                    None
-                                };
-                                match oktin_daemon::cuda_loader::load_resident_cuda_with_options(
-                                    dloader.as_ref(),
-                                    max_seq,
-                                    use_q4,
-                                    None,
-                                    kv_quant,
-                                    dtag,
-                                ) {
-                                    Ok(de) => {
-                                        let dvram = de.total_vram_bytes() / (1024 * 1024);
-                                        println!(
-                                            "Speculative draft ready: '{dname}' ({dvram} MiB VRAM, K={speculative_k})"
-                                        );
-                                        state.set_draft_cuda_engine(de, speculative_k);
-                                    }
-                                    Err(err) => {
-                                        eprintln!("Warning: draft CUDA load failed ({err}); continuing without speculative decoding.");
-                                    }
+                }
+                Some(gpu_layer_override.unwrap_or(auto_gpu.min(total_layers)))
+            }
+        } else {
+            gpu_layer_override
+        };
+        println!(
+            "Uploading model weights to {} ({label}, max_seq={max_seq}, gpu_layers={})...",
+            device_mode.as_str().to_uppercase(),
+            gpu_limit.unwrap_or(total_layers)
+        );
+        let cache_tag = if use_q4 && use_q4_cache {
+            Some(model_name.as_str())
+        } else {
+            None
+        };
+        let t_load = std::time::Instant::now();
+        match oktin_daemon::cuda_loader::load_resident_cuda_with_options(
+            loader.as_ref(),
+            max_seq,
+            use_q4,
+            gpu_limit,
+            kv_quant,
+            cache_tag,
+        ) {
+            Ok(ce) => {
+                let load_ms = t_load.elapsed().as_millis();
+                let vram_mb = ce.total_vram_bytes() / (1024 * 1024);
+                let kv_mb = ce.kv_cache_bytes() as f64 / (1024.0 * 1024.0);
+                println!(
+                    "CUDA engine ready in {load_ms} ms: {vram_mb} MiB VRAM (KV: {kv_mb:.1} MiB {:?}, {} GPU / {} CPU layers, {label})",
+                    ce.kv_quant,
+                    ce.layers.len(),
+                    ce.cpu_layer_count()
+                );
+                state.set_cuda_engine(ce);
+                if let Some(ref dpath) = draft_model_path {
+                    match load_optional_model_auto(Some(dpath)) {
+                        Ok((Some(dloader), _, dname)) => {
+                            let dtag = if use_q4 && use_q4_cache {
+                                Some(dname.as_str())
+                            } else {
+                                None
+                            };
+                            match oktin_daemon::cuda_loader::load_resident_cuda_with_options(
+                                dloader.as_ref(),
+                                max_seq,
+                                use_q4,
+                                None,
+                                kv_quant,
+                                dtag,
+                            ) {
+                                Ok(de) => {
+                                    let dvram = de.total_vram_bytes() / (1024 * 1024);
+                                    println!(
+                                        "Speculative draft ready: '{dname}' ({dvram} MiB VRAM, K={speculative_k})"
+                                    );
+                                    state.set_draft_cuda_engine(de, speculative_k);
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "Warning: draft CUDA load failed ({err}); continuing without speculative decoding."
+                                    );
                                 }
                             }
-                            Ok((None, _, _)) => {
-                                eprintln!(
-                                    "Warning: draft model not found at '{}'.",
-                                    dpath.display()
-                                );
-                            }
-                            Err(err) => {
-                                eprintln!("Warning: failed to open draft model ({err}).");
-                            }
+                        }
+                        Ok((None, _, _)) => {
+                            eprintln!("Warning: draft model not found at '{}'.", dpath.display());
+                        }
+                        Err(err) => {
+                            eprintln!("Warning: failed to open draft model ({err}).");
                         }
                     }
                 }
-                Err(err) => {
-                    eprintln!(
-                        "Warning: CUDA upload failed ({err}); falling back to CPU execution."
-                    );
-                }
+            }
+            Err(err) => {
+                eprintln!("Warning: CUDA upload failed ({err}); falling back to CPU execution.");
             }
         }
     }
@@ -701,7 +687,8 @@ fn cmd_run(args: &[String]) {
                 continue;
             }
             "--verify-cache" => {
-                std::env::set_var("OKTIN_VERIFY_CACHE", "1");
+                // SAFETY: called during single-threaded CLI startup before spawning daemon threads.
+                unsafe { std::env::set_var("OKTIN_VERIFY_CACHE", "1") };
                 continue;
             }
             _ => positional.push(arg.as_str()),
@@ -728,7 +715,9 @@ fn cmd_run(args: &[String]) {
             .to_lowercase();
         if resolve_model_file(&slug).is_none() {
             if !is_safe_hf_repo(raw_model) {
-                eprintln!("Error: repository '{raw_model}' is invalid. Use 'owner/model' without '..' or unsafe characters.");
+                eprintln!(
+                    "Error: repository '{raw_model}' is invalid. Use 'owner/model' without '..' or unsafe characters."
+                );
                 process::exit(1);
             }
             eprintln!("Model '{raw_model}' not found locally; pulling from Hugging Face...");
@@ -754,17 +743,16 @@ fn cmd_run(args: &[String]) {
             target_id: None,
         })
         .is_ok()
+            && let Ok(Some(line)) = c.read_line()
         {
-            if let Ok(Some(line)) = c.read_line() {
-                let models_slice = line
-                    .find("\"models\":")
-                    .map(|i| &line[i..])
-                    .unwrap_or(&line);
-                if let Some(loaded) = extract_json_string(models_slice, "id") {
-                    if loaded.eq_ignore_ascii_case(model) {
-                        matches_model = true;
-                    }
-                }
+            let models_slice = line
+                .find("\"models\":")
+                .map(|i| &line[i..])
+                .unwrap_or(&line);
+            if let Some(loaded) = extract_json_string(models_slice, "id")
+                && loaded.eq_ignore_ascii_case(model)
+            {
+                matches_model = true;
             }
         }
         if matches_model {

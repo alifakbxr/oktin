@@ -2,7 +2,7 @@ pub mod arch;
 pub mod json_min;
 pub mod q4_cache;
 
-use json_min::{parse_json, JsonValue};
+use json_min::{JsonValue, parse_json};
 #[cfg(unix)]
 use memmap2::{Advice, UncheckedAdvice};
 use memmap2::{Mmap, MmapOptions};
@@ -703,4 +703,4 @@ struct ShardMap {
 }
 
 mod safetensors;
-pub use safetensors::{detect_format, open_model_auto, SafeTensorsLoader};
+pub use safetensors::{SafeTensorsLoader, detect_format, open_model_auto};

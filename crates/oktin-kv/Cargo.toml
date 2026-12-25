@@ -2,6 +2,7 @@
 name = "oktin-kv"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Native shared, quantized (Q8/Q4), and tiered (HOT/WARM/COLD) KV Cache for Oktin"
 

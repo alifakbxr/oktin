@@ -187,20 +187,20 @@ impl RuntimePolicy {
     }
 
     pub fn apply_env(&mut self) {
-        if let Ok(val) = std::env::var("OKTIN_POLICY") {
-            if let Some(p) = PolicyPreset::parse(&val) {
-                *self = Self::from_preset(p);
-            }
+        if let Ok(val) = std::env::var("OKTIN_POLICY")
+            && let Some(p) = PolicyPreset::parse(&val)
+        {
+            *self = Self::from_preset(p);
         }
-        if let Ok(val) = std::env::var("OKTIN_OS_RESERVE_MB") {
-            if let Ok(n) = val.parse::<u64>() {
-                self.os_reserve_mb = Some(n);
-            }
+        if let Ok(val) = std::env::var("OKTIN_OS_RESERVE_MB")
+            && let Ok(n) = val.parse::<u64>()
+        {
+            self.os_reserve_mb = Some(n);
         }
-        if let Ok(val) = std::env::var("OKTIN_SWAP_SPILL_RATIO") {
-            if let Ok(r) = val.parse::<f64>() {
-                self.swap_spill_ratio = r.clamp(0.0, 0.70);
-            }
+        if let Ok(val) = std::env::var("OKTIN_SWAP_SPILL_RATIO")
+            && let Ok(r) = val.parse::<f64>()
+        {
+            self.swap_spill_ratio = r.clamp(0.0, 0.70);
         }
         if let Ok(val) = std::env::var("OKTIN_MADVISE") {
             match val.trim().to_ascii_lowercase().as_str() {
@@ -209,20 +209,20 @@ impl RuntimePolicy {
                 _ => {}
             }
         }
-        if let Ok(val) = std::env::var("OKTIN_MLOCK_WEIGHTS") {
-            if let Ok(b) = val.trim().parse::<bool>() {
-                self.mlock_weights = b;
-            }
+        if let Ok(val) = std::env::var("OKTIN_MLOCK_WEIGHTS")
+            && let Ok(b) = val.trim().parse::<bool>()
+        {
+            self.mlock_weights = b;
         }
-        if let Ok(val) = std::env::var("OKTIN_HUGEPAGES") {
-            if let Ok(b) = val.trim().parse::<bool>() {
-                self.hugepages = b;
-            }
+        if let Ok(val) = std::env::var("OKTIN_HUGEPAGES")
+            && let Ok(b) = val.trim().parse::<bool>()
+        {
+            self.hugepages = b;
         }
-        if let Ok(val) = std::env::var("OKTIN_CPU_PINNING") {
-            if let Ok(b) = val.trim().parse::<bool>() {
-                self.cpu_pinning = b;
-            }
+        if let Ok(val) = std::env::var("OKTIN_CPU_PINNING")
+            && let Ok(b) = val.trim().parse::<bool>()
+        {
+            self.cpu_pinning = b;
         }
     }
 }
@@ -499,14 +499,13 @@ pub fn available_ram_mb() -> u64 {
     {
         if let Ok(contents) = fs::read_to_string("/proc/meminfo") {
             for line in contents.lines() {
-                if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    if let Some(kb) = rest
+                if let Some(rest) = line.strip_prefix("MemAvailable:")
+                    && let Some(kb) = rest
                         .split_whitespace()
                         .next()
                         .and_then(|s| s.parse::<u64>().ok())
-                    {
-                        return kb / 1024;
-                    }
+                {
+                    return kb / 1024;
                 }
             }
         }
@@ -591,23 +590,22 @@ fn parse_macos_vm_stat(contents: &str) -> u64 {
     let mut reclaimable_pages: u64 = 0;
     for line in contents.lines() {
         if let Some(rest) = line.split("page size of ").nth(1) {
-            if let Some(num) = rest.split_whitespace().next() {
-                if let Ok(ps) = num.parse::<u64>() {
-                    page_size = ps;
-                }
+            if let Some(num) = rest.split_whitespace().next()
+                && let Ok(ps) = num.parse::<u64>()
+            {
+                page_size = ps;
             }
             continue;
         }
-        if line.starts_with("Pages free:")
+        if (line.starts_with("Pages free:")
             || line.starts_with("Pages inactive:")
             || line.starts_with("Pages speculative:")
-            || line.starts_with("Pages purgeable:")
+            || line.starts_with("Pages purgeable:"))
+            && let Some(val) = line.split(':').nth(1)
         {
-            if let Some(val) = line.split(':').nth(1) {
-                let digits = val.trim().trim_end_matches('.').replace('.', "");
-                if let Ok(pages) = digits.parse::<u64>() {
-                    reclaimable_pages = reclaimable_pages.saturating_add(pages);
-                }
+            let digits = val.trim().trim_end_matches('.').replace('.', "");
+            if let Ok(pages) = digits.parse::<u64>() {
+                reclaimable_pages = reclaimable_pages.saturating_add(pages);
             }
         }
     }

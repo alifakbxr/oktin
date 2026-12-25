@@ -2,6 +2,7 @@
 name = "oktin-edge"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Commercial IaaS Edge Sidecar Gateway (OpenAI HTTP API, Bearer Auth, Rate Limiting, Token Metering) for Oktin"
 

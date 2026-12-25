@@ -324,16 +324,18 @@ impl ResidentCudaEngine {
             // Hybrid CPU overflow layers (via `oktin_backend::HybridCpuOverflow`).
             if let Some(overflow) = &mut self.cpu_overflow {
                 chk(oktin_cuda_synchronize())?;
-                let mut host_hidden = vec![0.0f32; cfg.hidden];
+                if self.host_hidden_scratch.len() != cfg.hidden {
+                    self.host_hidden_scratch.resize(cfg.hidden, 0.0);
+                }
                 chk(oktin_cuda_memcpy_d2h(
-                    host_hidden.as_mut_ptr() as *mut c_void,
+                    self.host_hidden_scratch.as_mut_ptr() as *mut c_void,
                     self.d_hidden.as_ptr(),
                     cfg.hidden * 4,
                 ))?;
-                overflow.forward_layers(&mut host_hidden, pos);
+                overflow.forward_layers(&mut self.host_hidden_scratch, pos);
                 chk(oktin_cuda_memcpy_h2d(
                     self.d_hidden.as_ptr(),
-                    host_hidden.as_ptr() as *const c_void,
+                    self.host_hidden_scratch.as_ptr() as *const c_void,
                     cfg.hidden * 4,
                 ))?;
             }
@@ -371,24 +373,24 @@ impl ResidentCudaEngine {
                 let win = self.repetition_window.min(128);
                 let start = self.cached_tokens.len().saturating_sub(win);
                 // Deduplicate recent token IDs so each token is penalized only once per step.
-                let mut unique: Vec<u32> = Vec::with_capacity(win);
+                self.recent_unique_scratch.clear();
                 for &tok in &self.cached_tokens[start..] {
-                    if !unique.contains(&tok) {
-                        unique.push(tok);
+                    if !self.recent_unique_scratch.contains(&tok) {
+                        self.recent_unique_scratch.push(tok);
                     }
                 }
-                if !unique.is_empty() {
-                    let bytes = unique.len() * 4;
+                if !self.recent_unique_scratch.is_empty() {
+                    let bytes = self.recent_unique_scratch.len() * 4;
                     chk(oktin_cuda_memcpy_h2d(
                         self.d_recent_tokens.as_ptr(),
-                        unique.as_ptr() as *const c_void,
+                        self.recent_unique_scratch.as_ptr() as *const c_void,
                         bytes,
                     ))?;
                     chk(oktin_apply_repetition_penalty(
                         self.d_logits.as_f32_ptr(),
                         cfg.vocab as i32,
                         self.d_recent_tokens.as_ptr() as *const u32,
-                        unique.len() as i32,
+                        self.recent_unique_scratch.len() as i32,
                         self.repetition_penalty,
                     ))?;
                 }
@@ -396,14 +398,16 @@ impl ResidentCudaEngine {
 
             if self.sampling.temperature > 0.0 {
                 chk(oktin_cuda_synchronize())?;
-                let mut host_logits = vec![0.0f32; cfg.vocab];
+                if self.host_logits_scratch.len() != cfg.vocab {
+                    self.host_logits_scratch.resize(cfg.vocab, 0.0);
+                }
                 chk(oktin_cuda_memcpy_d2h(
-                    host_logits.as_mut_ptr() as *mut c_void,
+                    self.host_logits_scratch.as_mut_ptr() as *mut c_void,
                     self.d_logits.as_ptr(),
                     cfg.vocab * 4,
                 ))?;
                 Ok(sample_logits(
-                    &host_logits,
+                    &self.host_logits_scratch,
                     &self.sampling,
                     &mut self.rng_state,
                 ))
@@ -477,7 +481,7 @@ impl ResidentCudaEngine {
             .cached_tokens
             .iter()
             .zip(effective_prompt.iter())
-            .take_while(|(&a, &b)| a == b)
+            .take_while(|&(&a, &b)| a == b)
             .count();
         let max_reuse = effective_prompt.len().saturating_sub(1);
         let common_len = match_len.min(max_reuse);

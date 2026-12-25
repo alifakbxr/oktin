@@ -4,8 +4,8 @@
 use oktin_hw::governor::{GovernorMode, TrimLevel};
 use oktin_quant::quant_ladder::QuantTier;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Typed streaming delta separating normal output, reasoning, and tool-call JSON fragments.
 #[derive(Debug, Clone, PartialEq, Eq)]

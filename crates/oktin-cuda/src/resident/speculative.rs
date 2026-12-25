@@ -522,13 +522,13 @@ impl ResidentCudaEngine {
             .cached_tokens
             .iter()
             .zip(prompt_tokens.iter())
-            .take_while(|(&a, &b)| a == b)
+            .take_while(|&(&a, &b)| a == b)
             .count();
         let d_match = draft
             .cached_tokens
             .iter()
             .zip(prompt_tokens.iter())
-            .take_while(|(&a, &b)| a == b)
+            .take_while(|&(&a, &b)| a == b)
             .count();
         let common_len = t_match
             .min(d_match)

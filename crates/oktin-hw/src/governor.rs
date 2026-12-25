@@ -152,10 +152,10 @@ pub fn read_thermal_max_c() -> Option<f32> {
                 continue;
             }
             let temp_path = entry.path().join("temp");
-            if let Ok(raw) = fs::read_to_string(temp_path) {
-                if let Some(c) = parse_thermal_millic(&raw) {
-                    hottest = Some(hottest.map_or(c, |prev| prev.max(c)));
-                }
+            if let Ok(raw) = fs::read_to_string(temp_path)
+                && let Some(c) = parse_thermal_millic(&raw)
+            {
+                hottest = Some(hottest.map_or(c, |prev| prev.max(c)));
             }
         }
         hottest
@@ -182,14 +182,15 @@ pub fn detect_core_topology(logical_cores: usize) -> CoreTopology {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let s = name.to_string_lossy();
-                if let Some(idx) = s.strip_prefix("cpu") {
-                    if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) {
-                        let cap_path = entry.path().join("cpu_capacity");
-                        if let Ok(raw) = fs::read_to_string(cap_path) {
-                            if let Ok(c) = raw.trim().parse::<u64>() {
-                                caps.push(c);
-                            }
-                        }
+                if let Some(idx) = s.strip_prefix("cpu")
+                    && !idx.is_empty()
+                    && idx.chars().all(|c| c.is_ascii_digit())
+                {
+                    let cap_path = entry.path().join("cpu_capacity");
+                    if let Ok(raw) = fs::read_to_string(cap_path)
+                        && let Ok(c) = raw.trim().parse::<u64>()
+                    {
+                        caps.push(c);
                     }
                 }
             }
@@ -338,7 +339,7 @@ pub fn compute_governor_plan(
 pub fn apply_os_qos(mode: GovernorMode) {
     #[cfg(target_os = "linux")]
     {
-        extern "C" {
+        unsafe extern "C" {
             fn setpriority(which: i32, who: u32, prio: i32) -> i32;
         }
         const PRIO_PROCESS: i32 = 0;
@@ -352,7 +353,7 @@ pub fn apply_os_qos(mode: GovernorMode) {
 
     #[cfg(target_os = "macos")]
     {
-        extern "C" {
+        unsafe extern "C" {
             fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
         }
         const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;

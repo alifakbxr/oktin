@@ -2,6 +2,7 @@
 name = "oktin-vulkan"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Optional Vulkan 1.3 FP64-free GPU compute backend for Oktin (AMD, Intel Arc/UHD, lavapipe)"
 

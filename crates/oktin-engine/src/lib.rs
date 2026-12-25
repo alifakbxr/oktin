@@ -4,9 +4,9 @@
 //! Designed for embedding directly into Rust applications, servers, or `oktin-ffi`.
 
 use oktin_core::cpu_engine::{CpuResidentEngine, SamplingConfig};
-use oktin_hw::governor::GovernorMode;
 use oktin_hw::HardwareProfile;
-use oktin_loader::{open_model_auto, ModelFormatLoader};
+use oktin_hw::governor::GovernorMode;
+use oktin_loader::{ModelFormatLoader, open_model_auto};
 use oktin_protocol::{EngineError, RunReceipt, TokenEvent};
 use oktin_scheduler::{BatchScheduler, BatchTicket};
 use oktin_tokenizer::BpeTokenizer;
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use oktin_hw::governor::GovernorMode as EngineGovernorMode;
-pub use oktin_protocol::{KvMode, ZdrMode, ZdrPolicy, DEFAULT_MAX_TOKENS};
+pub use oktin_protocol::{DEFAULT_MAX_TOKENS, KvMode, ZdrMode, ZdrPolicy};
 
 /// Target execution device policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -368,10 +368,10 @@ impl OktinEngine {
 /// Returns the default stateless run telemetry path (`$XDG_STATE_HOME/oktin/runs.jsonl` or `~/.local/state/oktin/runs.jsonl`).
 /// Returns `None` if no user-private state directory is available (never falls back to shared `/tmp`).
 pub fn default_runs_jsonl_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("oktin").join("runs.jsonl"));
-        }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("oktin").join("runs.jsonl"));
     }
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

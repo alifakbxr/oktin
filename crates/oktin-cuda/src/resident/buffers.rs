@@ -205,16 +205,18 @@ impl DeviceWeight {
     /// must point to at least `out_dim` writable device `f32` elements.
     #[inline]
     pub unsafe fn gemv(&self, d_x: *const f32, d_out: *mut f32, out_dim: i32, in_dim: i32) -> i32 {
-        match self {
-            Self::Bf16(b) => oktin_bf16_gemv_fast(b.as_ptr(), d_x, d_out, out_dim, in_dim),
-            Self::Q4 { data, scales } => oktin_q4_gemv_fast(
-                data.as_ptr() as *const u8,
-                scales.as_ptr() as *const c_void,
-                d_x,
-                d_out,
-                out_dim,
-                in_dim,
-            ),
+        unsafe {
+            match self {
+                Self::Bf16(b) => oktin_bf16_gemv_fast(b.as_ptr(), d_x, d_out, out_dim, in_dim),
+                Self::Q4 { data, scales } => oktin_q4_gemv_fast(
+                    data.as_ptr() as *const u8,
+                    scales.as_ptr() as *const c_void,
+                    d_x,
+                    d_out,
+                    out_dim,
+                    in_dim,
+                ),
+            }
         }
     }
 
@@ -232,19 +234,21 @@ impl DeviceWeight {
         out_dim: i32,
         in_dim: i32,
     ) -> i32 {
-        match self {
-            Self::Bf16(b) => {
-                oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
+        unsafe {
+            match self {
+                Self::Bf16(b) => {
+                    oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
+                }
+                Self::Q4 { data, scales } => oktin_q4_gemm_prefill(
+                    data.as_ptr() as *const u8,
+                    scales.as_ptr() as *const c_void,
+                    d_x,
+                    d_out,
+                    batch_m,
+                    out_dim,
+                    in_dim,
+                ),
             }
-            Self::Q4 { data, scales } => oktin_q4_gemm_prefill(
-                data.as_ptr() as *const u8,
-                scales.as_ptr() as *const c_void,
-                d_x,
-                d_out,
-                batch_m,
-                out_dim,
-                in_dim,
-            ),
         }
     }
 
@@ -264,33 +268,35 @@ impl DeviceWeight {
         out_dim: i32,
         in_dim: i32,
     ) -> i32 {
-        match self {
-            Self::Bf16(b) => {
-                oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
-            }
-            Self::Q4 { data, scales } => {
-                if in_dim > 0 && (in_dim % 64) == 0 {
-                    oktin_q4_gemm_dp4a_prefill(
-                        data.as_ptr() as *const u8,
-                        scales.as_ptr() as *const c_void,
-                        d_x_pairs,
-                        d_x_scales,
-                        d_x_bias,
-                        d_out,
-                        batch_m,
-                        out_dim,
-                        in_dim,
-                    )
-                } else {
-                    oktin_q4_gemm_prefill(
-                        data.as_ptr() as *const u8,
-                        scales.as_ptr() as *const c_void,
-                        d_x,
-                        d_out,
-                        batch_m,
-                        out_dim,
-                        in_dim,
-                    )
+        unsafe {
+            match self {
+                Self::Bf16(b) => {
+                    oktin_bf16_gemv_matmul(b.as_ptr(), d_x, d_out, batch_m, out_dim, in_dim)
+                }
+                Self::Q4 { data, scales } => {
+                    if in_dim > 0 && (in_dim % 64) == 0 {
+                        oktin_q4_gemm_dp4a_prefill(
+                            data.as_ptr() as *const u8,
+                            scales.as_ptr() as *const c_void,
+                            d_x_pairs,
+                            d_x_scales,
+                            d_x_bias,
+                            d_out,
+                            batch_m,
+                            out_dim,
+                            in_dim,
+                        )
+                    } else {
+                        oktin_q4_gemm_prefill(
+                            data.as_ptr() as *const u8,
+                            scales.as_ptr() as *const c_void,
+                            d_x,
+                            d_out,
+                            batch_m,
+                            out_dim,
+                            in_dim,
+                        )
+                    }
                 }
             }
         }
@@ -344,7 +350,7 @@ pub struct ResidentConfig {
 /// Sampling configuration and logit sampler re-exported from `oktin_backend::math`
 /// (zero dependency on `oktin-core`).
 #[cfg(feature = "cuda")]
-pub use oktin_backend::math::{sample_logits, SamplingConfig};
+pub use oktin_backend::math::{SamplingConfig, sample_logits};
 
 #[cfg(feature = "cuda")]
 pub(super) struct PrefillScratch {

@@ -9,7 +9,7 @@
 No chat UI. No agent bloat. No Python. No Docker. No wrappers.
 
 Oktin does one job well: load a model and generate text. It reads Hugging Face `SafeTensors` models directly (or `.oktin` cache files) and runs on your laptop, desktop, or server as:
-- a **2.1 MB** command-line binary (`oktin`),
+- a **2.0 MB** command-line binary (`oktin`),
 - a **Rust library** (`oktin-engine`),
 - a **C library** (`oktin-ffi`) for Python, Go, Node, Swift, or C#, or
 - a local **OpenAI/Anthropic-compatible API** (`oktin-edge`).
@@ -17,7 +17,7 @@ Oktin does one job well: load a model and generate text. It reads Hugging Face `
 Use whatever client or UI you like (OpenCode, Claude Code, or your own app) on top of Oktin.
 
 <p>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-black?style=flat-square" alt="Rust" height="20" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.101%2B-black?style=flat-square" alt="Rust" height="20" /></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-black?style=flat-square" alt="License" height="20" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-black?style=flat-square" alt="Security Audit" height="20" /></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Dependencies-30%20crates-black?style=flat-square" alt="Dependencies" height="20" /></a>
@@ -27,7 +27,7 @@ Use whatever client or UI you like (OpenCode, Claude Code, or your own app) on t
 
 ## Why Oktin
 
-- **Small & simple:** Only 30 dependencies and a **2.1 MB** binary. No UI or chat state inside the engine.
+- **Small & simple:** Only 30 dependencies and a **2.0 MB** binary. No UI or chat state inside the engine.
 - **No conversion step:** Loads Hugging Face `SafeTensors` directly, with an optional `.oktin` cache for faster restarts (`--verify-cache` to check integrity).
 - **Saves memory automatically:** Supports 2-bit to 8-bit weights and compressed KV cache (`k8v4`, `q8`, `turbo`) that adapts to your available RAM/VRAM.
 - **Safe by default:** Listens on a private local Unix socket (`0600`) with no open network ports. Run logs (`runs.jsonl`) never save your prompts or replies.
@@ -131,7 +131,7 @@ Enforced as a strict monotonic DAG by [`crates/oktin-engine/tests/workspace_dag.
 | :--- | :--- | :--- |
 | **CPU (SIMD + scalar)** | `oktin-core` | Implemented, tested, **hardware-validated** (`x86_64` AVX-512/AVX2) |
 | **NVIDIA CUDA** | `oktin-cuda` | Implemented, tested, **hardware-validated** (`RTX 3050`, `Q4_G64`, `k8v4`) |
-| **Vulkan 1.3** | `oktin-vulkan` | Implemented, compiled (`--features vulkan`), Parity Oracle tested; full 18-op SPIR-V shaders pending |
+| **Vulkan 1.3** | `oktin-vulkan` | Implemented, compiled (`--features vulkan`), all 18 FP64-free SPIR-V shaders validated (`glslangValidator`), live Vulkan 1.3 parity tested (`RTX 3050`) |
 | **AMD ROCm / HIP** | `oktin-rocm` | Implemented, compiled, Parity Oracle tested; awaiting physical AMD GPU run |
 | **Apple Metal** | `oktin-metal` | Implemented, CI-compiled (`macos-latest`), Parity Oracle tested; awaiting Apple Silicon run |
 

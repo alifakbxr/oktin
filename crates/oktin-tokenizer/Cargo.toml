@@ -2,6 +2,7 @@
 name = "oktin-tokenizer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Pure stateless BPE/SentencePiece tokenizer for Oktin (zero hardcoded chat templates)"
 

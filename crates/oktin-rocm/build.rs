@@ -9,12 +9,12 @@ fn find_hipcc() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(out) = Command::new("which").arg("hipcc").output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() && Path::new(&s).is_file() {
-                return Some(PathBuf::from(s));
-            }
+    if let Ok(out) = Command::new("which").arg("hipcc").output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() && Path::new(&s).is_file() {
+            return Some(PathBuf::from(s));
         }
     }
     for cand in ["/opt/rocm/bin/hipcc", "/usr/bin/hipcc"] {
@@ -37,15 +37,15 @@ fn detect_gfx_targets() -> Vec<String> {
             return parsed;
         }
     }
-    if let Ok(out) = Command::new("rocminfo").output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Some(val) = line.trim().strip_prefix("Name:") {
-                    let name = val.trim();
-                    if name.starts_with("gfx") {
-                        return vec![name.to_string()];
-                    }
+    if let Ok(out) = Command::new("rocminfo").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(val) = line.trim().strip_prefix("Name:") {
+                let name = val.trim();
+                if name.starts_with("gfx") {
+                    return vec![name.to_string()];
                 }
             }
         }

@@ -125,14 +125,16 @@ mod tests {
                 })
                 .expect("enqueue within depth");
         }
-        assert!(sched
-            .enqueue(BatchTicket {
-                request_id: "overflow".to_string(),
-                tenant_id: "t-0".to_string(),
-                prompt_tokens: 16,
-                max_new_tokens: 16,
-            })
-            .is_err());
+        assert!(
+            sched
+                .enqueue(BatchTicket {
+                    request_id: "overflow".to_string(),
+                    tenant_id: "t-0".to_string(),
+                    prompt_tokens: 16,
+                    max_new_tokens: 16,
+                })
+                .is_err()
+        );
 
         {
             let batch = sched.admit_next_batch();

@@ -27,10 +27,10 @@ pub fn read_cpu_rapl_energy_uj() -> Option<u64> {
             "/sys/class/powercap/intel-rapl:0/energy_uj",
             "/sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj",
         ] {
-            if let Ok(raw) = fs::read_to_string(path) {
-                if let Ok(v) = raw.trim().parse::<u64>() {
-                    return Some(v);
-                }
+            if let Ok(raw) = fs::read_to_string(path)
+                && let Ok(v) = raw.trim().parse::<u64>()
+            {
+                return Some(v);
             }
         }
         None
@@ -53,13 +53,12 @@ pub fn read_cpu_temp_c() -> Option<f64> {
                 continue;
             }
             let p = entry.path().join("temp");
-            if let Ok(raw) = fs::read_to_string(p) {
-                if let Ok(milli_c) = raw.trim().parse::<f64>() {
-                    if (0.0..150_000.0).contains(&milli_c) {
-                        let c = milli_c / 1000.0;
-                        max_c = Some(max_c.map_or(c, |prev| prev.max(c)));
-                    }
-                }
+            if let Ok(raw) = fs::read_to_string(p)
+                && let Ok(milli_c) = raw.trim().parse::<f64>()
+                && (0.0..150_000.0).contains(&milli_c)
+            {
+                let c = milli_c / 1000.0;
+                max_c = Some(max_c.map_or(c, |prev| prev.max(c)));
             }
         }
         max_c

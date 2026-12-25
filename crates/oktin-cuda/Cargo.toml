@@ -2,6 +2,7 @@
 name = "oktin-cuda"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Clean-room CUDA backend for Oktin targeting NVIDIA GPUs (sm_75+) and hybrid CPU+GPU execution"
 

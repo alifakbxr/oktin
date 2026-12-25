@@ -518,15 +518,21 @@ impl ResidentCudaEngine {
                         ))?;
                     }
                     if self.sampling.temperature > 0.0 {
-                        let mut host_logits = vec![0.0f32; cfg.vocab];
+                        if self.host_logits_scratch.len() != cfg.vocab {
+                            self.host_logits_scratch.resize(cfg.vocab, 0.0);
+                        }
                         chk(oktin_cuda_memcpy_d2h_async(
-                            host_logits.as_mut_ptr() as *mut c_void,
+                            self.host_logits_scratch.as_mut_ptr() as *mut c_void,
                             self.d_logits.as_ptr(),
                             cfg.vocab * 4,
                             self.decode_stream,
                         ))?;
                         chk(oktin_cuda_stream_sync(self.decode_stream))?;
-                        next_tok = sample_logits(&host_logits, &self.sampling, &mut self.rng_state);
+                        next_tok = sample_logits(
+                            &self.host_logits_scratch,
+                            &self.sampling,
+                            &mut self.rng_state,
+                        );
                     } else {
                         chk(oktin_argmax_fast(
                             self.d_logits.as_f32_ptr(),

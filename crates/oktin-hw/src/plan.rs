@@ -163,7 +163,7 @@ impl FallbackLadderState {
             };
         // 8. KV Cache: Turbo (0) -> k8v4 (1) -> q8 (2) -> bf16 (3)
         s.rungs[Subsystem::KvCache as usize] = 1; // k8v4 default; Turbo opt-in
-                                                  // 9. Storage I/O: O_DIRECT/F_NOCACHE (0) -> io_uring (1) -> pread+madvise (2) -> buffered (3)
+        // 9. Storage I/O: O_DIRECT/F_NOCACHE (0) -> io_uring (1) -> pread+madvise (2) -> buffered (3)
         s.rungs[Subsystem::StorageIo as usize] = if kernel.o_direct || kernel.f_nocache {
             0
         } else if kernel.io_uring {

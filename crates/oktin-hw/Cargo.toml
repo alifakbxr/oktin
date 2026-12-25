@@ -2,6 +2,7 @@
 name = "oktin-hw"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Zero-dependency hardware auto-profiler and adaptive resource budget calculator for Oktin"
 

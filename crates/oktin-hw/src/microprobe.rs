@@ -14,10 +14,10 @@ pub const CPU_PROBE_BUDGET: Duration = Duration::from_millis(40);
 
 /// Returns the default cached hardware profile path (`~/.cache/oktin/hw_profile.json`).
 pub fn default_hw_profile_cache_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("oktin").join("hw_profile.json");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("oktin").join("hw_profile.json");
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return PathBuf::from(home)
