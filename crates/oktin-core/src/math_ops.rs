@@ -12,6 +12,12 @@ pub(crate) fn dot_bf16_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
             return unsafe { dot_bf16_f32_avx2(row_bytes, vec) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_engine::has_aarch64_neon() {
+            return unsafe { dot_bf16_f32_neon(row_bytes, vec) };
+        }
+    }
     let mut sum = 0.0f32;
     for (c, &v) in row_bytes.as_chunks::<2>().0.iter().zip(vec.iter()) {
         sum += bf16_to_f32(u16::from_le_bytes([c[0], c[1]])) * v;
@@ -29,6 +35,12 @@ pub(crate) fn dot_f32_row(row_bytes: &[u8], vec: &[f32]) -> f32 {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             return unsafe { dot_f32_f32_avx2(row_bytes, vec) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_engine::has_aarch64_neon() {
+            return unsafe { dot_f32_f32_neon(row_bytes, vec) };
         }
     }
     let mut sum = 0.0f32;
@@ -143,14 +155,14 @@ pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
 pub(crate) fn decode_tensor_f32(
     loader: &dyn ModelFormatLoader,
     entry: &TensorEntry,
-) -> Result<Vec<f32>, EngineError> {
+) -> Result<Vec<f32>, CoreError> {
     let raw = loader
         .weights_slice(&entry.name)
-        .map_err(|e| EngineError::ModelSliceError(e.to_string()))?;
+        .map_err(|e| CoreError::ModelSliceError(e.to_string()))?;
     match entry.dtype {
         TensorDtype::F32 => {
             if !raw.len().is_multiple_of(4) {
-                return Err(EngineError::ModelSliceError(format!(
+                return Err(CoreError::ModelSliceError(format!(
                     "tensor {} F32 byte len {} not divisible by 4",
                     entry.name,
                     raw.len()
@@ -165,7 +177,7 @@ pub(crate) fn decode_tensor_f32(
         }
         TensorDtype::F16 => {
             if !raw.len().is_multiple_of(2) {
-                return Err(EngineError::ModelSliceError(format!(
+                return Err(CoreError::ModelSliceError(format!(
                     "tensor {} F16 byte len {} not divisible by 2",
                     entry.name,
                     raw.len()
@@ -180,7 +192,7 @@ pub(crate) fn decode_tensor_f32(
         }
         TensorDtype::BF16 => {
             if !raw.len().is_multiple_of(2) {
-                return Err(EngineError::ModelSliceError(format!(
+                return Err(CoreError::ModelSliceError(format!(
                     "tensor {} BF16 byte len {} not divisible by 2",
                     entry.name,
                     raw.len()
@@ -197,7 +209,7 @@ pub(crate) fn decode_tensor_f32(
         | TensorDtype::Q4_0
         | TensorDtype::Int4Awq
         | TensorDtype::Int4Gptq
-        | TensorDtype::MlxQ4 => Err(EngineError::ModelSliceError(format!(
+        | TensorDtype::MlxQ4 => Err(CoreError::ModelSliceError(format!(
             "tensor '{}' uses raw quantized dtype {:?} without group scales in TransformerEngine fallback; load via resident CPU/CUDA engine",
             entry.name, entry.dtype
         ))),
@@ -209,10 +221,10 @@ pub(crate) fn decode_row_f32(
     entry: &TensorEntry,
     row: usize,
     cols: usize,
-) -> Result<Vec<f32>, EngineError> {
+) -> Result<Vec<f32>, CoreError> {
     let raw = loader
         .weights_slice(&entry.name)
-        .map_err(|e| EngineError::ModelSliceError(e.to_string()))?;
+        .map_err(|e| CoreError::ModelSliceError(e.to_string()))?;
     match entry.dtype {
         TensorDtype::F32 => {
             let start = row * cols * 4;
@@ -272,11 +284,11 @@ pub(crate) fn matvec_entry(
     vec: &[f32],
     rows: usize,
     cols: usize,
-) -> Result<Vec<f32>, EngineError> {
+) -> Result<Vec<f32>, CoreError> {
     assert_eq!(vec.len(), cols, "vector size mismatch");
     let raw = loader
         .weights_slice(&entry.name)
-        .map_err(|e| EngineError::ModelSliceError(e.to_string()))?;
+        .map_err(|e| CoreError::ModelSliceError(e.to_string()))?;
 
     let chunk_size = rows
         .div_ceil(crate::cpu_engine::cpu_threads().max(1))

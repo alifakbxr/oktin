@@ -21,6 +21,7 @@ type LayerKvPair = (Vec<Vec<f32>>, Vec<Vec<f32>>);
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_bf16_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX2+FMA support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 2)`.
     unsafe {
         use std::arch::x86_64::*;
         let n = vec.len().min(row_bytes.len() / 2);
@@ -62,6 +63,7 @@ unsafe fn dot_bf16_4rows_avx2(
     vec: &[f32],
     out4: &mut [f32; 4],
 ) {
+    // SAFETY: Caller guarantees AVX2+FMA support and `data.len() >= (r0 + 4) * in_dim * 2`; `i` stays `< n = vec.len().min(in_dim)`.
     unsafe {
         use std::arch::x86_64::*;
         let stride = in_dim * 2;
@@ -129,6 +131,7 @@ unsafe fn dot_bf16_4rows_avx512(
     vec: &[f32],
     out4: &mut [f32; 4],
 ) {
+    // SAFETY: Caller guarantees AVX-512F support and `data.len() >= (r0 + 4) * in_dim * 2`; `i` stays `< n = vec.len().min(in_dim)`.
     unsafe {
         use std::arch::x86_64::*;
         let stride = in_dim * 2;
@@ -205,12 +208,22 @@ pub(crate) fn dot_bf16_4rows(
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
             unsafe { dot_bf16_4rows_avx512(data, r0, in_dim, vec, out4) };
             return;
         }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
+            // SAFETY: AVX2+FMA detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
             unsafe { dot_bf16_4rows_avx2(data, r0, in_dim, vec, out4) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu_engine::has_aarch64_neon() {
+            // SAFETY: NEON detected and `data.len() >= (r0 + 4) * in_dim * 2` asserted above.
+            unsafe { dot_bf16_4rows_neon(data, r0, in_dim, vec, out4) };
             return;
         }
     }
@@ -224,6 +237,7 @@ pub(crate) fn dot_bf16_4rows(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_f32_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX2+FMA support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 4)`.
     unsafe {
         use std::arch::x86_64::*;
         let n = vec.len().min(row_bytes.len() / 4);
@@ -260,6 +274,7 @@ unsafe fn dot_f32_f32_avx2(row_bytes: &[u8], vec: &[f32]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_bf16_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX-512F support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 2)`.
     unsafe {
         use std::arch::x86_64::*;
         let n = vec.len().min(row_bytes.len() / 2);
@@ -292,6 +307,7 @@ unsafe fn dot_bf16_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot_f32_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    // SAFETY: Caller guarantees AVX-512F support; loop bounds clamp `i` within `n = vec.len().min(row_bytes.len() / 4)`.
     unsafe {
         use std::arch::x86_64::*;
         let n = vec.len().min(row_bytes.len() / 4);
@@ -323,11 +339,143 @@ unsafe fn dot_f32_f32_avx512(row_bytes: &[u8], vec: &[f32]) -> f32 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_bf16_f32_neon(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = vec.len().min(row_bytes.len() / 2);
+        let mut i = 0usize;
+        let mut acc = vdupq_n_f32(0.0);
+        let raw_ptr = row_bytes.as_ptr();
+        let vec_ptr = vec.as_ptr();
+
+        while i + 4 <= n {
+            let bytes = vld1_u8(raw_ptr.add(i * 2));
+            let halfs = vreinterpret_u16_u8(bytes);
+            let ints = vmovl_u16(halfs);
+            let shifted = vshlq_n_u32::<16>(ints);
+            let w_ps = vreinterpretq_f32_u32(shifted);
+            let v_ps = vld1q_f32(vec_ptr.add(i));
+            acc = vfmaq_f32(acc, w_ps, v_ps);
+            i += 4;
+        }
+
+        let mut sum = vaddvq_f32(acc);
+        while i < n {
+            let b0 = *raw_ptr.add(i * 2);
+            let b1 = *raw_ptr.add(i * 2 + 1);
+            sum += bf16_to_f32(u16::from_le_bytes([b0, b1])) * *vec_ptr.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_bf16_4rows_neon(
+    data: &[u8],
+    r0: usize,
+    in_dim: usize,
+    vec: &[f32],
+    out4: &mut [f32; 4],
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let stride = in_dim * 2;
+        let base = data.as_ptr();
+        let p0 = base.add(r0 * stride);
+        let p1 = base.add((r0 + 1) * stride);
+        let p2 = base.add((r0 + 2) * stride);
+        let p3 = base.add((r0 + 3) * stride);
+        let vp = vec.as_ptr();
+        let n = vec.len().min(in_dim);
+        let mut i = 0usize;
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut a1 = vdupq_n_f32(0.0);
+        let mut a2 = vdupq_n_f32(0.0);
+        let mut a3 = vdupq_n_f32(0.0);
+
+        while i + 4 <= n {
+            let v_ps = vld1q_f32(vp.add(i));
+            let w0 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
+                vld1_u8(p0.add(i * 2)),
+            ))));
+            let w1 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
+                vld1_u8(p1.add(i * 2)),
+            ))));
+            let w2 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
+                vld1_u8(p2.add(i * 2)),
+            ))));
+            let w3 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vreinterpret_u16_u8(
+                vld1_u8(p3.add(i * 2)),
+            ))));
+            a0 = vfmaq_f32(a0, w0, v_ps);
+            a1 = vfmaq_f32(a1, w1, v_ps);
+            a2 = vfmaq_f32(a2, w2, v_ps);
+            a3 = vfmaq_f32(a3, w3, v_ps);
+            i += 4;
+        }
+
+        let mut s = [
+            vaddvq_f32(a0),
+            vaddvq_f32(a1),
+            vaddvq_f32(a2),
+            vaddvq_f32(a3),
+        ];
+        let ptrs = [p0, p1, p2, p3];
+        while i < n {
+            let xv = *vp.add(i);
+            for k in 0..4 {
+                let p = ptrs[k];
+                s[k] += bf16_to_f32(u16::from_le_bytes([*p.add(i * 2), *p.add(i * 2 + 1)])) * xv;
+            }
+            i += 1;
+        }
+        *out4 = s;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_f32_neon(row_bytes: &[u8], vec: &[f32]) -> f32 {
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = vec.len().min(row_bytes.len() / 4);
+        let mut i = 0usize;
+        let mut acc = vdupq_n_f32(0.0);
+        let raw_ptr = row_bytes.as_ptr();
+        let vec_ptr = vec.as_ptr();
+
+        while i + 4 <= n {
+            let w_ps = vreinterpretq_f32_u8(vld1q_u8(raw_ptr.add(i * 4)));
+            let v_ps = vld1q_f32(vec_ptr.add(i));
+            acc = vfmaq_f32(acc, w_ps, v_ps);
+            i += 4;
+        }
+
+        let mut sum = vaddvq_f32(acc);
+        while i < n {
+            let b_off = i * 4;
+            let w = f32::from_le_bytes([
+                row_bytes[b_off],
+                row_bytes[b_off + 1],
+                row_bytes[b_off + 2],
+                row_bytes[b_off + 3],
+            ]);
+            sum += w * *vec_ptr.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
 mod math_ops;
 pub use math_ops::*;
 
 #[derive(Debug)]
-pub enum EngineError {
+pub enum CoreError {
     EmptyPrompt,
     ModelSliceError(String),
     PreFlightBudgetExceeded {
@@ -341,12 +489,12 @@ pub enum EngineError {
     },
 }
 
-impl fmt::Display for EngineError {
+impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EngineError::EmptyPrompt => write!(f, "prompt tokens cannot be empty"),
-            EngineError::ModelSliceError(msg) => write!(f, "model slice error: {msg}"),
-            EngineError::PreFlightBudgetExceeded {
+            CoreError::EmptyPrompt => write!(f, "prompt tokens cannot be empty"),
+            CoreError::ModelSliceError(msg) => write!(f, "model slice error: {msg}"),
+            CoreError::PreFlightBudgetExceeded {
                 estimated_mb,
                 budget_mb,
                 suggestion,
@@ -354,7 +502,7 @@ impl fmt::Display for EngineError {
                 f,
                 "pre-flight rejected: estimated memory {estimated_mb} MB exceeds budget {budget_mb} MB. Suggestion: {suggestion}"
             ),
-            EngineError::MemoryPressureThrottled {
+            CoreError::MemoryPressureThrottled {
                 psi_avg10,
                 threshold,
             } => write!(
@@ -365,7 +513,29 @@ impl fmt::Display for EngineError {
     }
 }
 
-impl std::error::Error for EngineError {}
+impl std::error::Error for CoreError {}
+
+impl From<CoreError> for oktin_protocol::EngineError {
+    fn from(err: CoreError) -> Self {
+        let code = match &err {
+            CoreError::EmptyPrompt => "EMPTY_PROMPT",
+            CoreError::ModelSliceError(_) => "MODEL_SLICE_ERROR",
+            CoreError::PreFlightBudgetExceeded { .. } => "PREFLIGHT_BUDGET_EXCEEDED",
+            CoreError::MemoryPressureThrottled { .. } => "MEMORY_PRESSURE_THROTTLED",
+        };
+        Self::new(code, err.to_string())
+    }
+}
+
+/// Parameters for [`TransformerEngine::generate_stream_with_loader`].
+pub struct GenerateStreamParams<'a> {
+    pub tenant_id: Option<&'a str>,
+    pub model_id: &'a str,
+    pub prompt_tokens: &'a [u32],
+    pub max_new_tokens: usize,
+    pub eos_token_id: Option<u32>,
+    pub layer_streaming: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct ForwardResult {
@@ -487,12 +657,12 @@ impl TransformerEngine {
     }
 
     /// Estimates working memory footprint before allocating KV blocks or executing tensor ops.
-    pub fn pre_flight_check(&self, token_count: usize) -> Result<(), EngineError> {
+    pub fn pre_flight_check(&self, token_count: usize) -> Result<(), CoreError> {
         // Check Linux PSI stall pressure
         if let Some(psi) = read_linux_memory_psi()
             && psi >= self.psi_threshold
         {
-            return Err(EngineError::MemoryPressureThrottled {
+            return Err(CoreError::MemoryPressureThrottled {
                 psi_avg10: psi,
                 threshold: self.psi_threshold,
             });
@@ -506,7 +676,7 @@ impl TransformerEngine {
         let estimated_working_mb = ((estimated_kv_bytes + 2 * 1024 * 1024) / (1024 * 1024)) as u64;
 
         if self.hot_ram_budget_mb > 0 && estimated_working_mb > self.hot_ram_budget_mb {
-            return Err(EngineError::PreFlightBudgetExceeded {
+            return Err(CoreError::PreFlightBudgetExceeded {
                 estimated_mb: estimated_working_mb,
                 budget_mb: self.hot_ram_budget_mb,
                 suggestion: "Use /mode safe or reduce context token count",
@@ -522,9 +692,9 @@ impl TransformerEngine {
         tenant_id: Option<&str>,
         model_id: &str,
         tokens: &[u32],
-    ) -> Result<ForwardResult, EngineError> {
+    ) -> Result<ForwardResult, CoreError> {
         if tokens.is_empty() {
-            return Err(EngineError::EmptyPrompt);
+            return Err(CoreError::EmptyPrompt);
         }
 
         self.pre_flight_check(tokens.len())?;
@@ -614,13 +784,13 @@ impl TransformerEngine {
     fn find_entry<'a>(
         entries: &'a [TensorEntry],
         candidates: &[&str],
-    ) -> Result<&'a TensorEntry, EngineError> {
+    ) -> Result<&'a TensorEntry, CoreError> {
         for name in candidates {
             if let Some(e) = entries.iter().find(|e| e.name == *name) {
                 return Ok(e);
             }
         }
-        Err(EngineError::ModelSliceError(format!(
+        Err(CoreError::ModelSliceError(format!(
             "missing tensor, tried: {}",
             candidates.join(", ")
         )))
@@ -654,9 +824,9 @@ impl TransformerEngine {
         model_id: &str,
         tokens: &[u32],
         layer_streaming: bool,
-    ) -> Result<ForwardResult, EngineError> {
+    ) -> Result<ForwardResult, CoreError> {
         if tokens.is_empty() {
-            return Err(EngineError::EmptyPrompt);
+            return Err(CoreError::EmptyPrompt);
         }
 
         self.pre_flight_check(tokens.len())?;
@@ -885,7 +1055,7 @@ impl TransformerEngine {
 
         let final_norm_e = Self::find_entry(entries, &["model.norm.weight", "norm.weight"])?;
         let final_norm_w = decode_tensor_f32(loader, final_norm_e)?;
-        let last_state = states.last().ok_or(EngineError::EmptyPrompt)?;
+        let last_state = states.last().ok_or(CoreError::EmptyPrompt)?;
         let final_hidden = rms_norm_weighted(last_state, &final_norm_w, rms_eps);
 
         // Update KV Cache with MiKV roles
@@ -930,9 +1100,9 @@ impl TransformerEngine {
         start_pos: usize,
         layer_kv: &mut [LayerKvPair],
         layer_streaming: bool,
-    ) -> Result<u32, EngineError> {
+    ) -> Result<u32, CoreError> {
         if step_tokens.is_empty() {
-            return Err(EngineError::EmptyPrompt);
+            return Err(CoreError::EmptyPrompt);
         }
 
         let entries = loader.tensor_entries();
@@ -1149,7 +1319,7 @@ impl TransformerEngine {
 
         let final_norm_e = Self::find_entry(entries, &["model.norm.weight", "norm.weight"])?;
         let final_norm_w = decode_tensor_f32(loader, final_norm_e)?;
-        let last_state = states.last().ok_or(EngineError::EmptyPrompt)?;
+        let last_state = states.last().ok_or(CoreError::EmptyPrompt)?;
         let final_hidden = rms_norm_weighted(last_state, &final_norm_w, rms_eps);
 
         let lm_head_entry = Self::find_entry(entries, &["lm_head.weight"]).unwrap_or(embed_entry);
@@ -1160,23 +1330,25 @@ impl TransformerEngine {
     /// Autoregressive token generation loop backed by `ModelFormatLoader` with incremental per-layer KV cache.
     /// Calls `on_token(token_id)` for each generated token; stops if `on_token` returns `false`,
     /// if `eos_token_id` is reached, or after `max_new_tokens`.
-    #[allow(clippy::too_many_arguments)]
     pub fn generate_stream_with_loader<F>(
         &mut self,
         loader: &dyn ModelFormatLoader,
-        _tenant_id: Option<&str>,
-        model_id: &str,
-        prompt_tokens: &[u32],
-        max_new_tokens: usize,
-        eos_token_id: Option<u32>,
-        layer_streaming: bool,
+        params: GenerateStreamParams<'_>,
         mut on_token: F,
-    ) -> Result<(usize, usize, usize), EngineError>
+    ) -> Result<(usize, usize, usize), CoreError>
     where
         F: FnMut(u32) -> bool,
     {
+        let GenerateStreamParams {
+            tenant_id: _tenant_id,
+            model_id,
+            prompt_tokens,
+            max_new_tokens,
+            eos_token_id,
+            layer_streaming,
+        } = params;
         if prompt_tokens.is_empty() {
-            return Err(EngineError::EmptyPrompt);
+            return Err(CoreError::EmptyPrompt);
         }
         self.pre_flight_check(prompt_tokens.len() + max_new_tokens)?;
 
