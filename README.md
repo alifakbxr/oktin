@@ -14,7 +14,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
   <a href="https://github.com/oktin-labs/oktin/releases"><img src="https://img.shields.io/github/downloads/oktin-labs/oktin/total?style=flat-square&color=2DA44E&label=Downloads" alt="GitHub Downloads" height="20" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-BF8700?style=flat-square" alt="License" height="20" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/cargo--audit-0%20vulns-2DA44E?style=flat-square" alt="Security Audit" height="20" /></a>
-  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Dependencies-30%20crates-8250DF?style=flat-square" alt="Dependencies" height="20" /></a>
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Runtime%20Deps-5%20crates-8250DF?style=flat-square" alt="Direct Runtime Dependencies" height="20" /></a>
   <a href="https://github.com/sponsors/alifakbxr"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-DB61A2?style=flat-square&logo=githubsponsors&logoColor=white" alt="Sponsor" height="20" /></a>
 </p>
 
@@ -22,7 +22,7 @@ Direct `SafeTensors`. Zero conversion. Zero Python. Zero Docker. Private by defa
 
 ## Highlights
 
-- **Tiny binaries (`30` crates):** **`1.31 MiB`** CPU-only (`1,376,448 B`) · **`1.80 MiB`** CUDA+NVRTC (`1,887,992 B`) · **`0.48 MiB`** `oktin-edge` (`505,888 B`).
+- **Tiny binaries (`5` direct external runtime crates):** **`<= 1.5 MiB`** CPU-only (`1,572,864 B` cap) · **`< 2.0 MiB`** CUDA+NVRTC (`2,097,152 B` cap) · **`oktin-edge`** HTTP sidecar. See [release-metadata.json](release-metadata.json).
 - **Direct `SafeTensors`:** Memory-maps standard Hugging Face checkpoints straight from disk with no GGUF conversion (optional `.oktin` cache with `--verify-cache`). Excludes pre-quantized `AWQ`/`GPTQ`, `PEFT`/LoRA, and `auto_map` Python code.
 - **Multimodal & modern architectures:** CUDA `embed`/`rerank`/`classify` (`BERT`, `RoBERTa`, `XLM-R`, `BGE-M3`), `Qwen3.5` Gated DeltaNet (`O(1)` linear attention), Sparse MoE (`Mixtral`, `Qwen2/3-MoE`), `Gemma 2/3`, `Phi-3/4`, pure-Rust `BitNet b1.58`, and feature-gated `vision` (RFC 1951 PNG) / `audio` (Whisper).
 - **Gentle & private by default:** Fast-TurboQuant FWHT `i8` KV, `--memory-guard`, Elastic Governor (`cudaDeviceScheduleBlockingSync` lowers laptop CPU temps), and `--zdr-mode strict` (RAM-only, `0700`/`0600` local socket, no logs or `.kv` spill).
@@ -46,14 +46,23 @@ oktin run Qwen/Qwen3-1.7B "Explain Rust ownership in two sentences."
 irm https://raw.githubusercontent.com/oktin-labs/oktin/main/install.ps1 | iex
 ```
 
-**From source:** `./install.sh --from-source` (optional `--cpu` or `--cuda`). **Offline mode:** `OKTIN_OFFLINE=1`.
+**From source:** `./install.sh --from-source` (optional `--cpu`, `--cuda`, `--rocm`, `--metal`, `--vulkan`). **Offline mode:** `OKTIN_OFFLINE=1`.
+
+### Documentation
+
+- **Beginner:** [Getting Started](docs/GETTING_STARTED.md) · [Installation](docs/INSTALLATION.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+- **Intermediate:** [CLI Reference](docs/CLI_REFERENCE.md) · [Continuous Batching](docs/CONTINUOUS_BATCHING.md) · [ZDR Policy](docs/ZDR_POLICY.md) · [Prefix Snapshots](docs/PREFIX_SNAPSHOTS.md)
+- **Advanced / Developer:** [Architecture](docs/ARCHITECTURE.md) · [Memory Model](docs/MEMORY_MODEL.md) · [Embedder Guide](docs/EMBEDDER_GUIDE.md) · [Reproducibility](docs/REPRODUCIBILITY.md) · [Binary Size Budget](docs/BINARY_SIZE_BUDGET.md)
 
 ---
 
 ## Common Commands
 
 ```bash
+oktin config --json                          # resolved zero-config defaults & env overrides
 oktin doctor --reprobe --json                # hardware & backend report
+oktin update --check                         # check for latest release (SHA-256 verified)
+oktin models                                 # list locally installed models (aliases: list, ls)
 oktin parity --all-backends                  # 18-op accuracy & live backend parity
 oktin zdr --check --json                     # verify strict zero data retention
 oktin inspect Qwen/Qwen3-1.7B --json         # header-only compat & RAM/VRAM estimate

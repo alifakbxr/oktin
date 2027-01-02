@@ -231,7 +231,7 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
     if logits.is_empty() {
         return 0;
     }
-    if cfg.temperature <= 0.0 {
+    if !cfg.temperature.is_finite() || cfg.temperature <= 0.0 {
         return argmax_f32(logits);
     }
     let temp = cfg.temperature.max(1e-5);
@@ -321,7 +321,11 @@ pub fn sample_logits(logits: &[f32], cfg: &SamplingConfig, rng_state: &mut u64) 
     for (_, p) in &mut probs {
         *p *= inv_sum;
     }
-    let cutoff = cfg.top_p.clamp(0.01, 1.0);
+    let cutoff = if cfg.top_p.is_finite() {
+        cfg.top_p.clamp(0.01, 1.0)
+    } else {
+        1.0
+    };
     let mut cum = 0.0f32;
     let mut keep = 0usize;
     for (_, p) in &probs {
@@ -629,5 +633,41 @@ mod tests {
             let tok = sample_logits(&logits, &cfg300, &mut rng);
             assert!(matches!(tok, 10 | 200 | 500), "unexpected tok {tok}");
         }
+    }
+
+    #[test]
+    fn test_sample_logits_adversarial_non_finite_and_empty() {
+        let mut rng = 99u64;
+        assert_eq!(sample_logits(&[], &SamplingConfig::default(), &mut rng), 0);
+        assert_eq!(
+            sample_logits(
+                &[f32::NAN, f32::NEG_INFINITY],
+                &SamplingConfig::default(),
+                &mut rng
+            ),
+            0
+        );
+        let logits = [1.0f32, 9.0, 2.0, f32::NAN, f32::INFINITY];
+        for bad_temp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            let cfg = SamplingConfig {
+                temperature: bad_temp,
+                top_p: f32::NAN,
+                top_k: 0,
+                ..Default::default()
+            };
+            assert_eq!(
+                sample_logits(&logits, &cfg, &mut rng),
+                1,
+                "non-finite/negative temp {bad_temp} must fall back to greedy finite argmax"
+            );
+        }
+        let cfg_bad_top_p = SamplingConfig {
+            temperature: 0.5,
+            top_p: f32::NAN,
+            top_k: 2,
+            ..Default::default()
+        };
+        let tok = sample_logits(&logits, &cfg_bad_top_p, &mut rng);
+        assert!(matches!(tok, 1 | 2), "unexpected tok {tok}");
     }
 }

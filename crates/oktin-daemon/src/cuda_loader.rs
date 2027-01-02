@@ -479,12 +479,21 @@ pub fn load_resident_cuda_with_options_and_label(
 
         let hidden = meta.hidden_size as usize;
         let vocab = meta.vocab_size as usize;
-        let rms_eps = if meta.rms_norm_eps > 0.0 {
+        if hidden == 0 {
+            return Err("invalid model config: hidden_size must be > 0".to_string());
+        }
+        if vocab == 0 {
+            return Err("invalid model config: vocab_size must be > 0".to_string());
+        }
+        if max_seq == 0 {
+            return Err("invalid model config: max_seq must be > 0".to_string());
+        }
+        let rms_eps = if meta.rms_norm_eps.is_finite() && meta.rms_norm_eps > 0.0 {
             meta.rms_norm_eps
         } else {
             1e-6
         };
-        let rope_theta = if meta.rope_theta > 0.0 {
+        let rope_theta = if meta.rope_theta.is_finite() && meta.rope_theta > 0.0 {
             meta.rope_theta
         } else {
             1_000_000.0
@@ -807,11 +816,19 @@ pub fn load_resident_cuda_with_options_and_label(
     }
 
     let prf = meta.partial_rotary_factor;
-    let rotary_dim = if prf > 0.0 && prf < 1.0 {
+    let rotary_dim = if prf.is_finite() && prf > 0.0 && prf < 1.0 {
         (((head_dim as f32 * prf) as usize) & !1).clamp(2, head_dim)
     } else {
         head_dim
     };
+    if num_heads == 0 || num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+        return Err(format!(
+            "invalid model config: num_attention_heads ({num_heads}) / num_key_value_heads ({num_kv_heads})"
+        ));
+    }
+    if head_dim == 0 || inter_dim == 0 {
+        return Err("invalid model config: head_dim and intermediate_size must be > 0".to_string());
+    }
 
     let cfg = ResidentConfig {
         hidden,

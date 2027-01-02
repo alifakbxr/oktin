@@ -1,0 +1,39 @@
+{
+  "version": "0.1.4.5",
+  "crate_version": "0.1.4",
+  "msrv": "1.101",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/oktin-labs/oktin",
+  "website": "https://oktin-labs.github.io",
+  "direct_external_runtime_crates": ["ash", "libc", "memmap2", "rayon", "sha2"],
+  "binary_caps_bytes": {
+    "cpu": 1572864,
+    "cuda_nvrtc": 2097152
+  },
+  "prebuilt_assets": [
+    "oktin-linux-x86_64.tar.gz",
+    "oktin-linux-x86_64-musl.tar.gz",
+    "oktin-linux-aarch64.tar.gz",
+    "oktin-linux-aarch64-musl.tar.gz",
+    "oktin-macos-aarch64.tar.gz",
+    "oktin-windows-x86_64.zip",
+    "oktin-windows-aarch64.zip",
+    "oktin-windows-x86_64-cuda12.9-sm61.zip"
+  ],
+  "supported_platforms": [
+    { "os": "linux", "arch": "x86_64", "libc": "glibc", "status": "prebuilt-ci-tested" },
+    { "os": "linux", "arch": "x86_64", "libc": "musl", "status": "prebuilt-ci-tested" },
+    { "os": "linux", "arch": "aarch64", "libc": "glibc", "status": "prebuilt-ci-tested" },
+    { "os": "linux", "arch": "aarch64", "libc": "musl", "status": "prebuilt-ci-tested" },
+    { "os": "macos", "arch": "aarch64", "status": "prebuilt-ci-tested" },
+    { "os": "windows", "arch": "x86_64", "status": "prebuilt-ci-tested" },
+    { "os": "windows", "arch": "aarch64", "status": "prebuilt-ci-tested" }
+  ],
+  "backends": [
+    { "name": "cpu", "status": "default-ci-tested" },
+    { "name": "cuda", "status": "hardware-verified-sm61-sm75-sm80-sm86-sm89" },
+    { "name": "vulkan", "status": "community-verified-intel-arc-and-mali" },
+    { "name": "rocm", "status": "source-build-compile-checked" },
+    { "name": "metal", "status": "source-build-compile-checked" }
+  ]
+}

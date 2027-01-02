@@ -1123,7 +1123,7 @@ pub(crate) fn parse_num_field(json: &str, key: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_digit() || matches!(*c, '.' | '-' | '+' | 'e' | 'E'))
         .collect();
-    if num_str.is_empty() {
+    if num_str.is_empty() || !num_str.parse::<f64>().is_ok_and(f64::is_finite) {
         None
     } else {
         Some(num_str)
@@ -1427,5 +1427,19 @@ mod tests {
         assert_ne!(a1, b);
         assert_ne!(a1 & (1u64 << 63), 0);
         assert_ne!(b & (1u64 << 63), 0);
+    }
+
+    #[test]
+    fn test_parse_num_field_rejects_malformed_and_non_finite() {
+        assert_eq!(parse_num_field(r#"{"temperature":-}"#, "temperature"), None);
+        assert_eq!(parse_num_field(r#"{"temperature":.}"#, "temperature"), None);
+        assert_eq!(
+            parse_num_field(r#"{"temperature":1e999}"#, "temperature"),
+            None
+        );
+        assert_eq!(
+            parse_num_field(r#"{"temperature":0.7}"#, "temperature").as_deref(),
+            Some("0.7")
+        );
     }
 }

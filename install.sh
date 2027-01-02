@@ -112,13 +112,35 @@ print_post_install() {
   fi
 
   echo
-  echo "Run 'oktin doctor' to verify detected CPU SIMD, RAM, GPU, and socket health."
+  echo "Quick Start:"
+  echo "  oktin doctor"
+  echo "  oktin run Qwen/Qwen3-1.7B \"Explain Rust ownership in two sentences.\""
+  echo "  oktin update --check"
+}
+
+is_musl_linux() {
+  if [[ "$OS_NAME" == "Linux" ]] && command -v ldd >/dev/null 2>&1; then
+    ldd --version 2>&1 | grep -qi musl && return 0
+  fi
+  return 1
 }
 
 select_prebuilt_asset() {
   case "${OS_NAME}:${ARCH_NAME}" in
-    Linux:x86_64|Linux:amd64)   echo "oktin-linux-x86_64.tar.gz" ;;
-    Linux:aarch64|Linux:arm64)  echo "oktin-linux-aarch64.tar.gz" ;;
+    Linux:x86_64|Linux:amd64)
+      if is_musl_linux; then
+        echo "oktin-linux-x86_64-musl.tar.gz"
+      else
+        echo "oktin-linux-x86_64.tar.gz"
+      fi
+      ;;
+    Linux:aarch64|Linux:arm64)
+      if is_musl_linux; then
+        echo "oktin-linux-aarch64-musl.tar.gz"
+      else
+        echo "oktin-linux-aarch64.tar.gz"
+      fi
+      ;;
     Darwin:arm64|Darwin:aarch64) echo "oktin-macos-aarch64.tar.gz" ;;
     *)                          echo "" ;;
   esac
@@ -204,8 +226,10 @@ try_install_prebuilt() {
   fi
 
   mkdir -p "$INSTALL_DIR"
-  install -m 755 "${dl_dir}/extract/oktin" "$INSTALL_DIR/oktin"
-  install -m 755 "${dl_dir}/extract/oktin-edge" "$INSTALL_DIR/oktin-edge"
+  install -m 755 "${dl_dir}/extract/oktin" "$INSTALL_DIR/.oktin.new.$$"
+  mv -f "$INSTALL_DIR/.oktin.new.$$" "$INSTALL_DIR/oktin"
+  install -m 755 "${dl_dir}/extract/oktin-edge" "$INSTALL_DIR/.oktin-edge.new.$$"
+  mv -f "$INSTALL_DIR/.oktin-edge.new.$$" "$INSTALL_DIR/oktin-edge"
   return 0
 }
 
@@ -290,8 +314,10 @@ fi
   cargo build --release --locked -p oktin-edge
 
   mkdir -p "$INSTALL_DIR"
-  install -m 755 target/release/oktin "$INSTALL_DIR/oktin"
-  install -m 755 target/release/oktin-edge "$INSTALL_DIR/oktin-edge"
+  install -m 755 target/release/oktin "$INSTALL_DIR/.oktin.new.$$"
+  mv -f "$INSTALL_DIR/.oktin.new.$$" "$INSTALL_DIR/oktin"
+  install -m 755 target/release/oktin-edge "$INSTALL_DIR/.oktin-edge.new.$$"
+  mv -f "$INSTALL_DIR/.oktin-edge.new.$$" "$INSTALL_DIR/oktin-edge"
 )
 
 print_post_install

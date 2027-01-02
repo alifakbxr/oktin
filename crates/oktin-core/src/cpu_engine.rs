@@ -1307,8 +1307,13 @@ impl HostWeight {
     }
 
     /// Dequantizes one row into a caller-provided buffer (zero allocation on steady-state decode).
+    /// Out-of-bounds row indices safely yield a zeroed vector of length `in_dim`.
     pub fn row_f32_into(&self, r: usize, out: &mut Vec<f32>) {
         out.clear();
+        if r >= self.out_dim() {
+            out.resize(self.in_dim(), 0.0);
+            return;
+        }
         match self {
             Self::Q4(m) => {
                 m.dequant_row_into(r, out);
@@ -2005,27 +2010,54 @@ impl CpuModelConfig {
                 .as_deref()
                 .is_some_and(|a| a.to_ascii_lowercase().contains("gelu"));
         let prf = meta.partial_rotary_factor;
-        let rotary_dim = if prf > 0.0 && prf < 1.0 {
+        let rotary_dim = if prf.is_finite() && prf > 0.0 && prf < 1.0 {
             (((head_dim as f32 * prf) as usize) & !1).clamp(2, head_dim)
         } else {
             head_dim
         };
+        let vocab = meta.vocab_size as usize;
+        if hidden == 0 {
+            return Err("invalid model config: hidden_size must be > 0".to_string());
+        }
+        if vocab == 0 {
+            return Err("invalid model config: vocab_size must be > 0".to_string());
+        }
+        if num_heads == 0 || num_kv_heads == 0 {
+            return Err(
+                "invalid model config: num_attention_heads and num_key_value_heads must be > 0"
+                    .to_string(),
+            );
+        }
+        if !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(format!(
+                "invalid model config: num_attention_heads ({num_heads}) must be divisible by num_key_value_heads ({num_kv_heads})"
+            ));
+        }
+        if head_dim == 0 {
+            return Err("invalid model config: head_dim must be > 0".to_string());
+        }
+        if inter_dim == 0 {
+            return Err("invalid model config: intermediate_size must be > 0".to_string());
+        }
+        if max_seq == 0 {
+            return Err("invalid model config: max_seq must be > 0".to_string());
+        }
         Ok(Self {
             hidden,
             q_dim,
             kv_dim,
             inter_dim,
-            vocab: meta.vocab_size as usize,
+            vocab,
             num_heads,
             num_kv_heads,
             head_dim,
             rotary_dim,
-            rms_eps: if meta.rms_norm_eps > 0.0 {
+            rms_eps: if meta.rms_norm_eps.is_finite() && meta.rms_norm_eps > 0.0 {
                 meta.rms_norm_eps
             } else {
                 1e-6
             },
-            rope_theta: if meta.rope_theta > 0.0 {
+            rope_theta: if meta.rope_theta.is_finite() && meta.rope_theta > 0.0 {
                 meta.rope_theta
             } else {
                 arch_desc.default_rope_theta
@@ -2034,9 +2066,15 @@ impl CpuModelConfig {
             rmsnorm_unit_offset: arch_desc.rmsnorm_unit_offset,
             scale_embeddings: arch_desc.scale_embeddings,
             use_gelu_tanh,
-            query_pre_attn_scalar: meta.query_pre_attn_scalar,
-            attn_logit_softcapping: meta.attn_logit_softcapping,
-            final_logit_softcapping: meta.final_logit_softcapping,
+            query_pre_attn_scalar: meta
+                .query_pre_attn_scalar
+                .filter(|v| v.is_finite() && *v > 0.0),
+            attn_logit_softcapping: meta
+                .attn_logit_softcapping
+                .filter(|v| v.is_finite() && *v > 0.0),
+            final_logit_softcapping: meta
+                .final_logit_softcapping
+                .filter(|v| v.is_finite() && *v > 0.0),
             is_moe: is_moe || arch_desc.is_moe,
             is_causal,
             is_encoder_post_ln,
@@ -5160,6 +5198,7 @@ mod v014_arch_tests {
                 model_type: "qwen3_5".to_string(),
                 hidden_size: h as u32,
                 layer_count: 1,
+                vocab_size: 16,
                 num_attention_heads: 1,
                 num_key_value_heads: 1,
                 intermediate_size: id as u32,
@@ -5302,6 +5341,7 @@ mod v014_arch_tests {
                 model_type: "qwen3_5".to_string(),
                 hidden_size: h as u32,
                 layer_count: 1,
+                vocab_size: 16,
                 num_attention_heads: 1,
                 num_key_value_heads: 1,
                 head_dim: Some(h),
@@ -6688,6 +6728,9 @@ pub fn apply_repetition_penalty_with_scratch(
     penalty: f32,
     seen_buf: &mut Vec<u32>,
 ) {
+    if !penalty.is_finite() || penalty <= 1.0 || recent.is_empty() || logits.is_empty() {
+        return;
+    }
     seen_buf.clear();
     seen_buf.extend_from_slice(recent);
     seen_buf.sort_unstable();
@@ -6811,5 +6854,48 @@ mod trellis_mul1_tests {
             .map(|(&dw, &qa)| dw * (qa as f32) * act_scale)
             .sum();
         assert!((dispatched - ref_f32).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod adversarial_failure_hunting_tests {
+    use super::*;
+
+    #[test]
+    fn repetition_penalty_ignores_non_finite_and_invalid_penalties() {
+        let orig = vec![2.0f32, -3.0, 0.5, 4.0];
+        let mut seen = Vec::new();
+        for bad in [
+            0.0,
+            -1.5,
+            0.9,
+            1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let mut logits = orig.clone();
+            apply_repetition_penalty_with_scratch(&mut logits, &[0, 1, 999], bad, &mut seen);
+            assert_eq!(logits, orig, "penalty {bad} must be a safe no-op");
+        }
+        let mut logits = orig.clone();
+        apply_repetition_penalty_with_scratch(&mut logits, &[0, 1, 999], 2.0, &mut seen);
+        assert_eq!(logits[0], 1.0);
+        assert_eq!(logits[1], -6.0);
+        assert_eq!(logits[2], 0.5);
+    }
+
+    #[test]
+    fn host_weight_row_f32_into_handles_oob_row_without_panicking() {
+        let w = HostWeight::Bf16 {
+            data: vec![0u8; 4 * 8 * 2],
+            out_dim: 4,
+            in_dim: 8,
+        };
+        let mut out = vec![1.0f32; 8];
+        w.row_f32_into(4, &mut out);
+        assert_eq!(out, vec![0.0f32; 8]);
+        w.row_f32_into(999, &mut out);
+        assert_eq!(out, vec![0.0f32; 8]);
     }
 }

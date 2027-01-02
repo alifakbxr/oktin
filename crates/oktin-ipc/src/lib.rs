@@ -413,10 +413,21 @@ pub fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
         let trimmed = after_key.trim_start();
         if let Some(after_colon) = trimmed.strip_prefix(':') {
             let val = after_colon.trim_start();
-            if val.starts_with("true") {
+            let is_delim = |rest: &str| {
+                rest.is_empty()
+                    || matches!(
+                        rest.as_bytes()[0],
+                        b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+            };
+            if let Some(rest) = val.strip_prefix("true")
+                && is_delim(rest)
+            {
                 return Some(true);
             }
-            if val.starts_with("false") {
+            if let Some(rest) = val.strip_prefix("false")
+                && is_delim(rest)
+            {
                 return Some(false);
             }
         }
@@ -471,7 +482,7 @@ pub fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
     let end = rest
         .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+' | 'e' | 'E'))
         .unwrap_or(rest.len());
-    rest[..end].parse::<f64>().ok()
+    rest[..end].parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 #[cfg(unix)]
@@ -1179,5 +1190,18 @@ mod tests {
         assert!(ensure_private_unix_dir(&link, uid).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_adversarial_ipc_json_helpers() {
+        assert_eq!(extract_json_bool(r#"{"flag":trueish}"#, "flag"), None);
+        assert_eq!(extract_json_bool(r#"{"flag":falsehood}"#, "flag"), None);
+        assert_eq!(extract_json_bool(r#"{"flag":true}"#, "flag"), Some(true));
+        assert_eq!(
+            extract_json_bool(r#"{"flag":false,"x":1}"#, "flag"),
+            Some(false)
+        );
+        assert_eq!(extract_json_f64(r#"{"v":1e400}"#, "v"), None);
+        assert_eq!(extract_json_f64(r#"{"v":0.5}"#, "v"), Some(0.5));
     }
 }

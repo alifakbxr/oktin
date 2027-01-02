@@ -66,7 +66,9 @@ impl BpeTokenizer {
         if let Some(vocab_obj) = vocab_obj_opt {
             for (token, id_val) in vocab_obj {
                 if let Some(id) = id_val.as_u64() {
-                    vocab_to_id.insert(token.clone(), id as u32);
+                    let id_u32 =
+                        u32::try_from(id).map_err(|_| format!("token id {id} exceeds u32::MAX"))?;
+                    vocab_to_id.insert(token.clone(), id_u32);
                 }
             }
         }
@@ -107,7 +109,13 @@ impl BpeTokenizer {
         if let Some(added) = added_arr_opt {
             for tok in added {
                 if let Some(obj) = tok.as_object() {
-                    let id = obj.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let id = match obj.get("id").and_then(|v| v.as_u64()) {
+                        Some(n) => Some(
+                            u32::try_from(n)
+                                .map_err(|_| format!("added_token id {n} exceeds u32::MAX"))?,
+                        ),
+                        None => None,
+                    };
                     let content = obj.get("content").and_then(|v| v.as_str());
                     if let (Some(id), Some(content)) = (id, content) {
                         vocab_to_id.insert(content.to_string(), id);
@@ -209,14 +217,22 @@ impl BpeTokenizer {
         if let Some(vocab_obj) = vocab_obj_opt {
             for (piece, id_val) in vocab_obj {
                 if let Some(id) = id_val.as_u64() {
-                    insert_piece(id as u32, piece, 0)?;
+                    let id_u32 =
+                        u32::try_from(id).map_err(|_| format!("token id {id} exceeds u32::MAX"))?;
+                    insert_piece(id_u32, piece, 0)?;
                 }
             }
         }
         if let Some(added) = added_arr_opt {
             for tok in added {
                 if let Some(obj) = tok.as_object() {
-                    let id = obj.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let id = match obj.get("id").and_then(|v| v.as_u64()) {
+                        Some(n) => Some(
+                            u32::try_from(n)
+                                .map_err(|_| format!("added_token id {n} exceeds u32::MAX"))?,
+                        ),
+                        None => None,
+                    };
                     let content = obj.get("content").and_then(|v| v.as_str());
                     if let (Some(id), Some(content)) = (id, content) {
                         let mut extra = 0u8;
@@ -923,5 +939,17 @@ mod tests {
             "<think>ok</think><tool_call>ok</tool_call><tool_response>ok</tool_response>",
         );
         assert_eq!(ids, vec![100, 1, 101, 102, 1, 103, 104, 1, 105]);
+    }
+
+    #[test]
+    fn test_adversarial_tokenizer_u32_overflow_and_oob_decode() {
+        let overflow_vocab = r#"{"model":{"vocab":{"a":4294967296},"merges":[]}}"#;
+        assert!(BpeTokenizer::from_json_str(overflow_vocab).is_err());
+        let overflow_added = r#"{"model":{"vocab":{"a":0},"merges":[]},"added_tokens":[{"id":4294967296,"content":"<x>"}]}"#;
+        assert!(BpeTokenizer::from_json_str(overflow_added).is_err());
+        let empty = BpeTokenizer::empty();
+        assert_eq!(empty.decode(&[0, 999999, u32::MAX]), "");
+        let emoji_chunks = pretokenize_gpt2_bpe("hi😀 's 123");
+        assert_eq!(emoji_chunks.concat(), "hi😀 's 123");
     }
 }

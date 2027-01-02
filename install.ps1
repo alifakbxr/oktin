@@ -6,23 +6,46 @@
 # Zero admin rights, zero Python, zero Docker.
 
 param(
+    [string]$Version = "",
+    [string]$Backend = "",
+    [switch]$FromSource,
     [switch]$AllowUnverified
 )
 
 $ErrorActionPreference = "Stop"
 
 $InstallDir = if ($env:OKTIN_INSTALL_DIR) { $env:OKTIN_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "oktin\bin" }
-$Backend = if ($env:OKTIN_BACKEND) { $env:OKTIN_BACKEND.ToLower() } else { "auto" }
+$Backend = if ($Backend) { $Backend.ToLower() } elseif ($env:OKTIN_BACKEND) { $env:OKTIN_BACKEND.ToLower() } else { "auto" }
 $Repo = if ($env:OKTIN_REPO) { $env:OKTIN_REPO } else { "oktin-labs/oktin" }
 $RepoUrl = if ($env:OKTIN_REPO_URL) { $env:OKTIN_REPO_URL } else { "https://github.com/$Repo.git" }
 $Ref = if ($env:OKTIN_REF) { $env:OKTIN_REF } else { "main" }
-$Version = if ($env:OKTIN_VERSION) { $env:OKTIN_VERSION } else { "latest" }
-$FromSource = ($env:OKTIN_FROM_SOURCE -eq "1")
+$Version = if ($Version) { $Version } elseif ($env:OKTIN_VERSION) { $env:OKTIN_VERSION } else { "latest" }
+$FromSource = $FromSource.IsPresent -or ($env:OKTIN_FROM_SOURCE -eq "1")
 $AllowUnverified = $AllowUnverified.IsPresent -or ($env:OKTIN_ALLOW_UNVERIFIED -eq "1")
 
 $TmpDir = $null
 $WorkDir = (Get-Location).Path
 $InLocalCheckout = (Test-Path (Join-Path $WorkDir "Cargo.toml")) -and (Test-Path (Join-Path $WorkDir "crates\oktin-daemon"))
+
+function Install-BinarySafely {
+    param([string]$Source, [string]$Dest)
+    $Backup = "$Dest.old"
+    if (Test-Path $Backup) {
+        Remove-Item -Force $Backup -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $Dest) {
+        Move-Item -Force $Dest $Backup
+    }
+    try {
+        Copy-Item -Force $Source $Dest
+    } catch {
+        if (Test-Path $Backup) {
+            Move-Item -Force $Backup $Dest -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    Remove-Item -Force $Backup -ErrorAction SilentlyContinue
+}
 
 function Write-PostInstall {
     Write-Host "==> Installed:"
@@ -37,7 +60,10 @@ function Write-PostInstall {
     }
 
     Write-Host ""
-    Write-Host "Run 'oktin doctor' to verify detected CPU SIMD, RAM, GPU, and IPC health."
+    Write-Host "Quick Start:"
+    Write-Host "  oktin doctor"
+    Write-Host "  oktin run Qwen/Qwen3-1.7B `"Explain Rust ownership in two sentences.`""
+    Write-Host "  oktin update --check"
 }
 
 function Initialize-MsvcEnvironment {
@@ -142,8 +168,8 @@ function Try-InstallPrebuilt {
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Copy-Item -Force $OktinExe (Join-Path $InstallDir "oktin.exe")
-    Copy-Item -Force $EdgeExe (Join-Path $InstallDir "oktin-edge.exe")
+    Install-BinarySafely $OktinExe (Join-Path $InstallDir "oktin.exe")
+    Install-BinarySafely $EdgeExe (Join-Path $InstallDir "oktin-edge.exe")
     return $true
 }
 
@@ -215,8 +241,8 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-        Copy-Item -Force "target\release\oktin.exe" (Join-Path $InstallDir "oktin.exe")
-        Copy-Item -Force "target\release\oktin-edge.exe" (Join-Path $InstallDir "oktin-edge.exe")
+        Install-BinarySafely "target\release\oktin.exe" (Join-Path $InstallDir "oktin.exe")
+        Install-BinarySafely "target\release\oktin-edge.exe" (Join-Path $InstallDir "oktin-edge.exe")
     } finally {
         Pop-Location
     }

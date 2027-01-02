@@ -41,7 +41,14 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            JsonValue::Number(n) if *n >= 0.0 => Some(*n as u64),
+            JsonValue::Number(n)
+                if n.is_finite()
+                    && *n >= 0.0
+                    && n.fract() == 0.0
+                    && *n < 18446744073709551616.0 =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -293,6 +300,9 @@ impl<'a> Parser<'a> {
         let n: f64 = s
             .parse()
             .map_err(|e| format!("invalid number '{s}': {e}"))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite number '{s}'"));
+        }
         Ok(JsonValue::Number(n))
     }
 }
@@ -313,5 +323,16 @@ mod tests {
 
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         assert!(parse_json(&deep).is_err());
+    }
+
+    #[test]
+    fn test_adversarial_json_numbers_and_as_u64() {
+        assert!(parse_json("1e400").is_err());
+        assert!(parse_json("-1e400").is_err());
+        assert_eq!(JsonValue::Number(3.7).as_u64(), None);
+        assert_eq!(JsonValue::Number(f64::INFINITY).as_u64(), None);
+        assert_eq!(JsonValue::Number(f64::NAN).as_u64(), None);
+        assert_eq!(JsonValue::Number(-1.0).as_u64(), None);
+        assert_eq!(JsonValue::Number(42.0).as_u64(), Some(42));
     }
 }

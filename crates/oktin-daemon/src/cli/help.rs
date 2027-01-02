@@ -4,13 +4,13 @@ pub fn print_usage() {
          Usage:\n\
            oktin [command]\n\n\
          Available Commands:\n\
-           serve | up    Start oktin daemon (CPU, GPU, or Hybrid)\n\
            run           Run a model (auto-detects best device, defaults to Q4)\n\
+           serve | up    Start oktin daemon (CPU, GPU, or Hybrid)\n\
            embed         Compute dense text embeddings (mean | cls | last | weighted_mean)\n\
            rerank        Rank documents against a query by relevance score\n\
            classify      Classify text or compute reward score\n\
-           pull          Pull a SafeTensors model from Hugging Face (single or sharded)\n\
-           list | ls     List models\n\
+           pull | download Pull a SafeTensors model from Hugging Face (single or sharded)\n\
+           list | ls | models List locally installed models\n\
            ps            List running models\n\
            show          Show information for a model\n\
            inspect       Header-only compatibility & RAM/VRAM inspection (zero weight load)\n\
@@ -23,6 +23,8 @@ pub fn print_usage() {
            launch        Print local agent config (opencode|claude|pi|hermes|openclaw)\n\
            calibrate     Probe & cache optimal GPU/CPU split and KV settings\n\
            doctor        Check CPU SIMD, RAM, GPU VRAM, and socket health\n\
+           config        Show resolved zero-config defaults and active overrides\n\
+           update | upgrade Check for or install the latest Oktin release\n\
            profile       Show hardware profile and memory budgets\n\
            status        Check daemon ping and loaded models\n\
            runs          Show recent stateless run telemetry (runs.jsonl)\n\
@@ -33,7 +35,9 @@ pub fn print_usage() {
            monitor | top Lightweight live host & daemon telemetry\n\
            metrics       Export Prometheus or JSON metrics\n\
            cache         Inspect, verify, or clean local caches\n\
+           ssd           Manage opt-in SSD prefix snapshot cache\n\
            schema        Print JSON Schema for oktin-protocol types\n\
+           version       Show version for oktin\n\
            help          Help about any command\n\n\
          Flags:\n\
            --speculative <mode> Choose off | ngram | draft for a new daemon (OKTIN_SPECULATIVE)\n\
@@ -113,17 +117,35 @@ pub fn print_command_help(cmd: &str) -> bool {
                --no-telemetry                      Force runs.jsonl telemetry off\n\
                -h, --help                          Show this help"
         }
-        "pull" => {
+        "pull" | "download" => {
             "Pull a SafeTensors model from Hugging Face Hub (single or sharded).\n\n\
-             Usage:\n  oktin pull <owner/repo> [--revision <rev>]\n\n\
+             Usage:\n  oktin pull <owner/repo> [--revision <rev>]\n  oktin download <owner/repo> [--revision <rev>]\n\n\
              Flags:\n\
                -h, --help   Show this help"
         }
-        "list" | "ls" => {
+        "list" | "ls" | "models" => {
             "List locally installed models in ~/.local/share/oktin/models/.\n\n\
-             Usage:\n  oktin list\n  oktin ls\n\n\
+             Usage:\n  oktin list\n  oktin ls\n  oktin models\n\n\
              Flags:\n\
                -h, --help   Show this help"
+        }
+        "update" | "upgrade" => {
+            "Check for or install the latest Oktin release with SHA-256 verification.\n\n\
+             Usage:\n  oktin update [flags]\n  oktin upgrade [flags]\n\n\
+             Flags:\n\
+               --check          Check for updates without installing\n\
+               --version <tag>  Install a specific release tag (e.g. v0.1.4.5)\n\
+               --cpu            Allow switching a GPU build to a CPU-only prebuilt\n\
+               --force          Reinstall even if already on the latest version\n\
+               --json           Emit machine-readable JSON\n\
+               -h, --help       Show this help"
+        }
+        "config" => {
+            "Show resolved zero-config defaults, directories, and active OKTIN_* overrides.\n\n\
+             Usage:\n  oktin config [--json]\n\n\
+             Flags:\n\
+               --json      Emit machine-readable JSON\n\
+               -h, --help  Show this help"
         }
         "ps" => {
             "List models currently loaded in the running daemon.\n\n\

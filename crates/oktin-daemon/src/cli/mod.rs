@@ -8,6 +8,7 @@ pub mod ops;
 pub mod parity;
 pub mod speculative;
 pub mod ssd;
+pub mod update;
 pub mod zdr;
 
 pub fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {

@@ -90,7 +90,16 @@ fn cmd_up(args: &[String]) {
                 process::exit(1);
             }
         },
-        None => DeviceMode::Cpu,
+        None => {
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
+            {
+                DeviceMode::parse("auto")
+            }
+            #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+            {
+                DeviceMode::Cpu
+            }
+        }
     };
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
@@ -2294,7 +2303,7 @@ fn main() {
                 process::exit(1);
             }
         }
-        "list" | "ls" => cmd_list(),
+        "list" | "ls" | "models" => cmd_list(),
         "ps" => cmd_ps(&args[1..]),
         "stop" | "unload" => cmd_stop(&args[1..]),
         "show" => cmd_show(&args[1..]),
@@ -2306,7 +2315,9 @@ fn main() {
         "eval-kl" => cmd_eval_kl(&args[1..]),
         "launch" => cmd_launch(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
-        "pull" => cmd_pull(&args[1..]),
+        "pull" | "download" => cmd_pull(&args[1..]),
+        "update" | "upgrade" => cli::update::cmd_update(&args[1..]),
+        "config" => cli::update::cmd_config(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "runs" => cmd_runs(&args[1..]),
         "parity" => cmd_parity(&args[1..]),

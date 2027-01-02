@@ -461,21 +461,23 @@ pub(crate) fn dispatch_request(
                         .and_then(|loader| loader.metadata().eos_token_id)
                 });
 
-            if let Some(service) = state.batching.get() {
-                if let Some(vocab) = state
+            if (state.tokenizer.is_some() || state.batching.get().is_some())
+                && let Some(vocab) = state
                     .model
                     .as_ref()
                     .map(|m| m.metadata().vocab_size)
                     .filter(|n| *n > 0)
-                    && token_ids.iter().any(|id| *id as usize >= vocab as usize)
-                {
-                    state.unregister_request(&req.id);
-                    let _ = write_ndjson_line(
-                        writer,
-                        &format_error(&req.id, "invalid_token", "token exceeds model vocabulary"),
-                    );
-                    return;
-                }
+                && token_ids.iter().any(|id| *id as usize >= vocab as usize)
+            {
+                state.unregister_request(&req.id);
+                let _ = write_ndjson_line(
+                    writer,
+                    &format_error(&req.id, "invalid_token", "token exceeds model vocabulary"),
+                );
+                return;
+            }
+
+            if let Some(service) = state.batching.get() {
                 let json = req_json_mode
                     .unwrap_or(false)
                     .then(oktin_core::grammar::JsonConstraint::object);
@@ -2088,10 +2090,14 @@ fn apply_profile_overrides(
     if let Some(m) = overrides.max_tokens {
         cfg.max_tokens = m;
     }
-    if let Some(t) = overrides.temperature {
+    if let Some(t) = overrides.temperature
+        && t.is_finite()
+    {
         cfg.temperature = t.clamp(0.0, 2.0);
     }
-    if let Some(p) = overrides.top_p {
+    if let Some(p) = overrides.top_p
+        && p.is_finite()
+    {
         cfg.top_p = p.clamp(0.01, 1.0);
     }
     cfg

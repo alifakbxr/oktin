@@ -171,7 +171,13 @@ pub unsafe extern "C" fn oktin_engine_generate(
     user_data: *mut c_void,
 ) -> i32 {
     unsafe {
-        if handle.is_null() || prompt_tokens.is_null() || n_tokens == 0 {
+        if handle.is_null()
+            || prompt_tokens.is_null()
+            || n_tokens == 0
+            || n_tokens > (isize::MAX as usize) / std::mem::size_of::<u32>()
+            || !temperature.is_finite()
+            || temperature < 0.0
+        {
             return -1;
         }
         let tokens = std::slice::from_raw_parts(prompt_tokens, n_tokens);
@@ -202,7 +208,11 @@ pub unsafe extern "C" fn oktin_engine_generate_text(
     user_data: *mut c_void,
 ) -> i32 {
     unsafe {
-        if handle.is_null() || prompt_utf8.is_null() {
+        if handle.is_null()
+            || prompt_utf8.is_null()
+            || !temperature.is_finite()
+            || temperature < 0.0
+        {
             return -1;
         }
         let Ok(prompt_str) = CStr::from_ptr(prompt_utf8).to_str() else {
@@ -541,6 +551,49 @@ mod tests {
 
             let _freed = oktin_engine_trim(handle);
             oktin_engine_cancel(handle);
+
+            // Adversarial FFI inputs: huge n_tokens, non-finite/negative temp, OOB token id.
+            let bad_len = oktin_engine_generate(
+                handle,
+                prompt_tokens.as_ptr(),
+                usize::MAX,
+                1,
+                0.0,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(bad_len, -1);
+            let bad_temp = oktin_engine_generate(
+                handle,
+                prompt_tokens.as_ptr(),
+                prompt_tokens.len(),
+                1,
+                f32::NAN,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(bad_temp, -1);
+            let neg_temp = oktin_engine_generate_text(
+                handle,
+                prompt_c.as_ptr(),
+                1,
+                -0.5,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(neg_temp, -1);
+            let oob_tok = [999_999u32];
+            let bad_tok = oktin_engine_generate(
+                handle,
+                oob_tok.as_ptr(),
+                oob_tok.len(),
+                1,
+                0.0,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(bad_tok, -1);
+
             oktin_engine_free(handle);
         }
 

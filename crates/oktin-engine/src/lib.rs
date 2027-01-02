@@ -279,6 +279,15 @@ impl OktinEngine {
         if prompt_tokens.is_empty() {
             return Err(EngineError::new("empty_prompt", "prompt_tokens is empty"));
         }
+        let vocab = self.loader.metadata().vocab_size as usize;
+        if vocab > 0
+            && let Some(&tok) = prompt_tokens.iter().find(|&&t| t as usize >= vocab)
+        {
+            return Err(EngineError::new(
+                "invalid_token",
+                format!("token id {tok} exceeds model vocabulary ({vocab})"),
+            ));
+        }
 
         let _slot = self
             .scheduler
@@ -309,13 +318,24 @@ impl OktinEngine {
             eng.clear_kv();
         }
         eng.set_sampling(SamplingConfig {
-            temperature: if params.deterministic {
+            temperature: if params.deterministic
+                || !params.temperature.is_finite()
+                || params.temperature <= 0.0
+            {
                 0.0
             } else {
-                params.temperature
+                params.temperature.clamp(0.0, 2.0)
             },
-            top_p: params.top_p,
-            repeat_penalty: params.repeat_penalty,
+            top_p: if params.top_p.is_finite() {
+                params.top_p.clamp(0.01, 1.0)
+            } else {
+                1.0
+            },
+            repeat_penalty: if params.repeat_penalty.is_finite() {
+                params.repeat_penalty.clamp(1.0, 2.0)
+            } else {
+                1.0
+            },
             ..SamplingConfig::default()
         });
 
